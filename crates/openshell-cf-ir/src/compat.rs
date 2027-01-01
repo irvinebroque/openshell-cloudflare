@@ -240,7 +240,7 @@ pub fn analyze_compatibility(
         tier: CompatibilityTier::Native,
         feature: "Sandbox VM Isolation".to_owned(),
         policy_path: "$".to_owned(),
-        summary: "Each sandbox runs inside an isolated Firecracker microVM managed by a SQLite-backed Durable Object.".to_owned(),
+        summary: "Each sandbox runs inside a dedicated microVM managed by a SQLite-backed Durable Object.".to_owned(),
         cloudflare_mechanism: "Cloudflare Containers (`scheduling_policy: durable_object`)".to_owned(),
         remediation: None,
     });
@@ -292,8 +292,8 @@ pub fn analyze_compatibility(
                     feature: "Landlock Hard Requirement".to_owned(),
                     policy_path: "landlock.compatibility".to_owned(),
                     summary: "Cloudflare Containers' microVM kernel returns ENOSYS for Landlock syscalls; `landlock.compatibility: hard_requirement` cannot be enforced.".to_owned(),
-                    cloudflare_mechanism: "Firecracker microVM boundary (Landlock unavailable in guest kernel)".to_owned(),
-                    remediation: Some("Set `landlock.compatibility: best_effort` or compile with `--mode best-effort` to rely on Firecracker VM isolation + opportunistic Landlock.".to_owned()),
+                    cloudflare_mechanism: "Dedicated microVM boundary (Landlock unavailable in guest kernel)".to_owned(),
+                    remediation: Some("Set `landlock.compatibility: best_effort` or compile with `--mode best-effort` to rely on dedicated microVM isolation + opportunistic Landlock.".to_owned()),
                 });
             } else {
                 findings.push(CompatibilityFindingIr {
@@ -301,8 +301,8 @@ pub fn analyze_compatibility(
                     tier: CompatibilityTier::Degraded,
                     feature: "Landlock Hard Requirement (Degraded)".to_owned(),
                     policy_path: "landlock.compatibility".to_owned(),
-                    summary: "Cloudflare Containers' microVM kernel returns ENOSYS for Landlock; degraded in best-effort mode to Firecracker VM boundary + non-root bootstrap.".to_owned(),
-                    cloudflare_mechanism: "Firecracker microVM isolation + `openshell-bootstrap.sh` capability drop + opportunistic Landlock probe".to_owned(),
+                    summary: "The guest kernel returns ENOSYS for Landlock. Best-effort mode relies on a dedicated microVM and a non-root bootstrap.".to_owned(),
+                    cloudflare_mechanism: "Dedicated microVM isolation + `openshell-bootstrap.sh` capability drop + opportunistic Landlock probe".to_owned(),
                     remediation: Some("Update policy to `landlock.compatibility: best_effort` if guest-kernel Landlock is not strictly required.".to_owned()),
                 });
             }
@@ -313,9 +313,9 @@ pub fn analyze_compatibility(
                 tier: CompatibilityTier::Degraded,
                 feature: "Filesystem Policy & Landlock (`best_effort`)".to_owned(),
                 policy_path: "filesystem_policy".to_owned(),
-                summary: "Cloudflare's microVM kernel currently lacks Landlock ABI v3+ (ENOSYS) and `durable_object` `exec()` retains root capabilities; isolation relies on the Firecracker VM boundary, non-root entrypoint (`setpriv`), and opportunistic Landlock probing.".to_owned(),
-                cloudflare_mechanism: "Firecracker microVM boundary + non-root `openshell-bootstrap.sh` + opportunistic Landlock check".to_owned(),
-                remediation: Some("Treat the Firecracker microVM as the primary filesystem boundary; never mount host secrets inside the container.".to_owned()),
+                summary: "Cloudflare's microVM kernel currently lacks Landlock ABI v3+ (ENOSYS) and `durable_object` `exec()` retains root capabilities. Isolation relies on the dedicated microVM boundary, non-root entrypoint (`setpriv`), and opportunistic Landlock probing.".to_owned(),
+                cloudflare_mechanism: "Dedicated microVM boundary + non-root `openshell-bootstrap.sh` + opportunistic Landlock check".to_owned(),
+                remediation: Some("Treat the dedicated microVM as the primary isolation boundary. Keep host secrets outside the container.".to_owned()),
             });
         }
     }
@@ -329,7 +329,7 @@ pub fn analyze_compatibility(
             policy_path: "process".to_owned(),
             summary: "Under Cloudflare's `durable_object` scheduling policy, `ctx.container.exec()` processes retain root Linux capabilities regardless of `user`. The generated bootstrap drops all capabilities via `setpriv` for PID 1 workloads.".to_owned(),
             cloudflare_mechanism: "`openshell-bootstrap.sh` (`setpriv --inh-caps=-all --bounding-set=-all --no-new-privs`)".to_owned(),
-            remediation: Some("Use the Firecracker VM as the security boundary and invoke sandboxed commands through the bootstrap wrapper when capability dropping is required.".to_owned()),
+            remediation: Some("Use the dedicated microVM as the security boundary and invoke sandboxed commands through the bootstrap wrapper when capability dropping is required.".to_owned()),
         });
     }
 

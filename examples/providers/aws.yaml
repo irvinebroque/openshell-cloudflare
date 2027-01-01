@@ -1,4 +1,6 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Adapted for Cloudflare Containers from OpenShell providers/aws.yaml
 
 id: aws
 display_name: AWS

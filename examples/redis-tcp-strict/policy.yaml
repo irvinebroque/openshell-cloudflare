@@ -1,6 +1,8 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# Adapted for Cloudflare Containers from OpenShell examples/transparent-tcp-redis/policy.yaml
 
-# Example 3: Upstream OpenShell transparent TCP policy (Redis).
+# Example 3: Transparent TCP access to Redis.
 # Used to verify strict fail-closed compatibility diagnostics on Cloudflare Containers.
 version: 1
 

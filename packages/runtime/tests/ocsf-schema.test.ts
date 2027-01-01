@@ -174,7 +174,7 @@ function makeSampleIr(): PolicyIR {
   };
 }
 
-describe("Official NVIDIA OCSF v1.8.0 JSON Schema Validation", () => {
+describe("OCSF v1.8.0 schema validation with OpenShell fixtures", () => {
   it("compiles all 5 official upstream OCSF v1.8.0 JSON schemas", () => {
     const schemaFiles = fs.readdirSync(OCSF_DIR).filter((f) => f.endsWith(".json"));
     expect(schemaFiles).toHaveLength(5);
@@ -341,7 +341,8 @@ describe("Official NVIDIA OCSF v1.8.0 JSON Schema Validation", () => {
         "landlock-unavailable",
         createLandlockUnavailableFinding({
           context: deviceContext,
-          reason: "Cloudflare Containers use Firecracker microVM isolation instead of Landlock",
+          reason:
+            "The dedicated microVM isolates the container. Guest Landlock rules are unavailable.",
         }),
       ],
     ];

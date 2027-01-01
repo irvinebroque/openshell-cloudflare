@@ -491,7 +491,7 @@ fi
 if [ -r /sys/kernel/security/lsm ] && grep -qw "landlock" /sys/kernel/security/lsm; then
   echo "[openshell-bootstrap] Landlock LSM detected in guest kernel (compat=${{LANDLOCK_COMPAT}})" >&2
 else
-  echo "[openshell-bootstrap] Landlock LSM unavailable in guest kernel (ENOSYS); relying on Firecracker VM boundary (compat=${{LANDLOCK_COMPAT}})" >&2
+  echo "[openshell-bootstrap] Landlock LSM unavailable in guest kernel (ENOSYS); relying on the dedicated microVM boundary (compat=${{LANDLOCK_COMPAT}})" >&2
   if [ "$LANDLOCK_COMPAT" = "hard_requirement" ]; then
     echo "[openshell-bootstrap] ERROR: landlock.compatibility=hard_requirement cannot be satisfied" >&2
     exit 78

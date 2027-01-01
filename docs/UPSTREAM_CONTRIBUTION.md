@@ -18,12 +18,12 @@ This repository is engineered from the ground up to meet **`ai-openshell/openshe
 
 ### Path A: Official Companion Adapter (`ai-openshell/openshell-cloudflare` or `@openshell/cloudflare-runtime`)
 - Works **today** on Cloudflare Containers with zero kernel modifications required.
-- Lets teams keep their existing `policy.yaml`, `providers/*.yaml`, `openshell-prover` CI checks, and OCSF v1.8.0 audit pipelines while deploying onto Cloudflare's global Firecracker microVM fleet with zero Docker-in-Container.
+- Lets teams keep their existing `policy.yaml`, `providers/*.yaml`, `openshell-prover` CI checks, and OCSF v1.8.0 audit pipelines while deploying to Cloudflare Containers in dedicated microVMs with zero Docker-in-Container.
 
-### Path B: Upstream Policy Conformance Export & Firecracker ComputeDriver RFC
+### Path B: Upstream Policy Conformance Export & Cloudflare Containers ComputeDriver RFC
 1. **On `ai-openshell/openshell`:**
    - Propose exporting a machine-readable `policy-conformance` corpus (similar to our [`conformance/scenarios.json`](../conformance/scenarios.json)) so external microVM runtimes can certify L7/credential/OCSF parity automatically in CI.
-   - Propose an RFC for an **External-Boundary `ComputeDriver` Profile** leveraging stock `openshell` CLI's existing Cloudflare Edge WebSocket tunnel (`wss://<host>/_ws_tunnel`, `auth_mode: "cloudflare_jwt"`) so `openshell sandbox create` can drive Cloudflare Containers natively once either Landlock ABI 3+ is enabled in Cloudflare's Firecracker guest kernel or the external-VM isolation profile is accepted.
+   - Propose an RFC for an **External-Boundary `ComputeDriver` Profile** leveraging stock `openshell` CLI's existing Cloudflare Edge WebSocket tunnel (`wss://<host>/_ws_tunnel`, `auth_mode: "cloudflare_jwt"`) so `openshell sandbox create` can drive Cloudflare Containers natively once either Landlock ABI 3+ is enabled in the Cloudflare Containers guest kernel or the external-VM isolation profile is accepted.
 2. **On `cloudflare/containers#274`:**
-   - Share that OpenShell's mandatory Landlock ABI 3+ check protects `/.openshell` from a same-UID in-guest broker—a threat eliminated by Cloudflare's out-of-VM Durable Object + Outbound Interception boundary.
-   - Pair this native policy compiler/runtime with enabling `CONFIG_SECURITY_LANDLOCK=y` in Cloudflare's 6.18 Firecracker guest kernel for full `filesystem_policy` parity and general Linux self-sandboxing compatibility.
+   - Explain how OpenShell uses Landlock to protect `/.openshell` from the agent, and how this adapter keeps its credential broker outside the dedicated microVM.
+   - Explore applying `filesystem_policy` rules inside the guest when the kernel exposes Landlock ABI 3 or newer.

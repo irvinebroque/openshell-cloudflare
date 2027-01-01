@@ -15,7 +15,7 @@
 
 OpenShell's default Linux runtime (`openshell-sandbox`) is designed to work portably on shared-kernel hosts (Docker, Podman, Kubernetes), where it uses **Landlock ABI v3+** (`prepare_capability_free_baseline`) to isolate its in-guest `/.openshell` control directory from a same-UID agent.
 
-On **Cloudflare Containers** (`durable_object` scheduling), each container already runs inside a dedicated **Firecracker microVM** while the control plane, DNS stack, L7 proxy, and credential store live **outside the VM** in Workers and SQLite Durable Objects ([cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)). Because those enforcement surfaces already sit at the platform boundary, **`openshell-cloudflare`** treats **OpenShell's YAML policy schema as the portable contract** and compiles and enforces it natively on **Cloudflare's out-of-VM boundary** (Firecracker microVMs + Durable Object outbound interception) without running an in-guest broker:
+With `durable_object` scheduling, each Cloudflare Container runs in a **dedicated microVM**. This project compiles OpenShell policies into rules that Workers and Durable Objects enforce outside the VM. The agent runs inside the guest while the credential broker and outbound HTTP controls run outside it.
 
 - **Zero schema drift:** The Rust compiler links NVIDIA's actual upstream `openshell-policy-schema` crate directly—no hand-ported YAML parser.
 - **Configuration, not logic:** `openshell-cf compile` generates a minimal ~35-line Worker entrypoint + canonical `policy.ir.json` + auto-generated policy-specific Vitest suite, statically verified in-process by VoidZero's **`oxc_parser`** & **`oxc_codegen`**.
@@ -35,7 +35,7 @@ On **Cloudflare Containers** (`durable_object` scheduling), each container alrea
                                    + auto-generated tests/policy.test.ts (Vitest)
                                    + wrangler.jsonc / cloudflare.config.ts / openshell-bootstrap.sh
                 │
-                ▼  Cloudflare Edge (Workers Runtime — OUTSIDE the Firecracker VM)
+                ▼  Cloudflare Edge (Workers Runtime — outside the dedicated microVM)
   ┌──────────────────────────────────────────┐    ┌──────────────────────────────────────────┐
   │ OpenShellSandboxDO (SQLite DO)           │───▶│ OpenShellOutboundHandler (Worker)        │
   │ - First-match intercepts (<=128 entries) │    │ - SNI vs Host authority guard (2004)     │
@@ -48,7 +48,7 @@ On **Cloudflare Containers** (`durable_object` scheduling), each container alrea
                         │ ctx.container           │ - Official OCSF v1.8.0 audit telemetry   │
                         ▼                         └────────────────────▲─────────────────────┘
   ┌────────────────────────────────────────────────────────────────────┴─────────────────────┐
-  │ Firecracker MicroVM (disposable, zero real secrets, no public DNS / raw internet)        │
+  │ Dedicated microVM (disposable, no public DNS or direct internet access)                  │
   │ - Ephemeral CA at /etc/cloudflare/certs/cloudflare-containers-ca.crt                     │
   │ - Opaque placeholders only (`openshell:resolve:env:*`)                                   │
   │ - Snapshot-safe CA refresh + opportunistic Landlock probe + `setpriv` cap drop           │
@@ -172,7 +172,7 @@ export class SandboxDO extends DurableObject<Env> {
 
 | OpenShell Feature | Cloudflare Containers Mechanism | Status |
 |---|---|---|
-| **Outer Sandbox Isolation** | Dedicated Firecracker microVM per Durable Object + zeroed `dm-thin` root disk | **Native (Firecracker microVM)** |
+| **Outer Sandbox Isolation** | Dedicated microVM per container | **Native** |
 | **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | **Native** |
 | **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | **Native** |
 | **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | **Native** |
@@ -183,20 +183,18 @@ export class SandboxDO extends DurableObject<Env> {
 | **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | **Native** |
 | **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | **Native** |
 | **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | **Native** |
-| **`filesystem_policy` & `landlock`** | Firecracker VM boundary + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** *(full parity if Firecracker guest enables `CONFIG_SECURITY_LANDLOCK=y`)* |
+| **`filesystem_policy` & `landlock`** | Dedicated microVM + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** |
 | **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** |
 | **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** |
 
-### What's Needed from Cloudflare Containers to Close Remaining Gaps
+### Current compatibility limits
 
-Everything at the **HTTP/HTTPS L7 layer outside the VM** works natively today. Closing the remaining `Unsupported` and `Degraded` rows in a platform-native way requires three concrete Cloudflare Containers / `workerd` capabilities (ranked by real-world customer impact):
-
-| Priority | Cloudflare Platform Capability Needed | What It Unlocks | Why It Matters |
-|---|---|---|---|
-| **P1 (Critical)** | **Promote `interceptOutboundTcp()` to GA** *(with exact-hostname synthetic DNS mapping)* | **`protocol: tcp`** (Postgres, Redis, SSH bastions, raw gRPC via `cloudflare:sockets` or Workers VPC) **and `tls: skip`** (SNI-peek TLS passthrough for cert-pinned binaries) | `interceptOutboundTcp(addr, binding)` already exists behind `workerd_experimental` (`container.h` / `setEgressTcp` in `container.capnp`), currently limited to `<ip\|cidr>[:port]`. Promoting it to GA—and mapping registered exact hostnames to synthetic `198.18.0.0/15` placeholder IPs when `enableInternet: false`—is the **single highest-leverage unlock** so SRE and data agents can reach raw TCP services without turning off default-deny egress. |
-| **P2 (High for Realtime)** | **Pass `101 Switching Protocols` WebSocket upgrades through `interceptOutboundHttp(s)`** | **`protocol: websocket`** (`WEBSOCKET_TEXT`, GraphQL-over-WS, and `websocket_credential_rewrite` using standard Workers `WebSocketPair`) | Inbound container traffic (`getTcpPort().fetch()`) already preserves `101` WebSocket upgrades. Symmetric `101` passthrough on outbound intercepts lets our existing `WorkerEntrypoint` inspect client-to-server text frames and close violations with RFC 6455 code `1008` natively—unblocking realtime `wss://` agent APIs and WebSocket MCP transports. |
-| **P3 (Polish / Evals)** | **Enable `CONFIG_SECURITY_LANDLOCK=y` in the Firecracker guest kernel** *(plus optional read-only `virtio-blk` rootfs / capability-dropped `exec()`)* | Full kernel-enforced **`filesystem_policy`** parity (`landlock.compatibility: hard_requirement`, [cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)) | Because each container is already a disposable single-tenant Firecracker microVM with zero secrets on disk, this is not a cross-tenant isolation blocker. Its main value is **intra-sandbox tamper protection** (e.g. preventing a coding agent from editing its own test suite or eval harness inside the same VM) and strict compliance parity. |
-| **Non-Goal** | *No platform change needed for `binaries:`* | — | Cloudflare intercepts egress at the VM boundary rather than per Linux PID (`/proc/<pid>/exe`). On Cloudflare Containers, isolating untrusted tools into separate fast-booting Durable Object microVMs—or exposing sensitive tools behind narrow virtual Worker endpoints (`http://tool.internal/`)—is a cleaner native pattern than per-binary rules inside a shared shell. |
+| Feature | Limit | Example |
+|---|---|---|
+| Raw TCP and TLS passthrough | The adapter uses HTTP and HTTPS interception. Raw TCP and `tls: skip` need TCP interception with hostname routing. | PostgreSQL, Redis, SSH, and clients that pin certificates |
+| Outbound WebSockets | The adapter needs the outbound proxy to forward the `101 Switching Protocols` response before it can inspect frames or rewrite credentials. | WebSocket-based MCP tools |
+| Filesystem rules | A dedicated microVM isolates the container from other workloads. Protecting files from an agent inside the same VM requires guest support for [Landlock ABI 3 or newer](https://github.com/cloudflare/containers/issues/274) and a process that applies the rules. | Letting an agent edit code while keeping its test suite read-only |
+| Per-binary egress | Outbound interception identifies the VM, so it cannot distinguish individual processes inside it. | Run tools with different network permissions in separate containers. |
 
 ---
 
@@ -249,9 +247,9 @@ openshell-cloudflare/
 │       ├── tests/                 # 70 Vitest tests (Rust->TS IR, Wasm parity, E2E codegen, OCSF, 45 conformance, fast-check, DO)
 │       └── workerd-smoke/         # Real Cloudflare workerd integration smoke test (SQLite DO + WebCrypto + Wasm YAML)
 ├── conformance/
-│   ├── ocsf-v1.8.0/               # 5 official upstream NVIDIA OCSF v1.8.0 JSON Schemas
+│   ├── ocsf-v1.8.0/               # 5 OCSF v1.8.0 JSON schemas from OpenShell
 │   └── scenarios.json             # 45 traceable upstream ai-openshell/openshell policy-conformance scenarios
-├── examples/                      # Verbatim OpenShell policies + multi-protocol SRE agent + provider profiles
+├── examples/                      # Adapted OpenShell policies, an SRE agent policy, and provider profiles
 ├── docs/                          # Deep architecture notes, contribution guide, and primary-source specs
 ├── oxlint.json / .oxfmtrc.json    # VoidZero Oxlint & Oxfmt configs
 ├── tsdown.config.ts               # VoidZero Rolldown + Oxc bundler config
@@ -462,4 +460,4 @@ describe("OpenShell policy conformance: github-agent-sandbox", () => {
 
 ## License
 
-Licensed under the [Apache License, Version 2.0](./LICENSE).
+Licensed under the [Apache License, Version 2.0](./LICENSE). See [NOTICE](./NOTICE) for OpenShell and OCSF attribution.

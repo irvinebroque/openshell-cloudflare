@@ -1,0 +1,31 @@
+OpenShell
+
+Copyright (c) 2025-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+
+The scenarios in conformance/scenarios.json adapt OpenShell policy tests
+to this project's JSON format and runtime. Each upstreamSource field
+identifies the original test.
+
+The GitHub and Redis policies and the AWS and GitHub provider profiles
+in examples/ adapt the OpenShell files named in their headers.
+The policy examples in docs/research/openshell-spec.md also include
+OpenShell material.
+
+The five OCSF 1.8.0 schemas in conformance/ocsf-v1.8.0/ are unchanged
+copies from crates/openshell-ocsf-validate/schemas/v1.8.0/ in OpenShell.
+
+OpenShell source (Apache License 2.0)
+https://github.com/ai-openshell/openshell/tree/66bc6f56e4aaa73902925c3eb07178f7d7c55566
+
+OCSF notice
+https://github.com/ocsf/ocsf-schema/blob/1.8.0/NOTICE
+
+Open Cybersecurity Schema Framework
+
+Copyright © OCSF a Series of LF Projects, LLC
+For web site terms of use, trademark policy and other project policies please see https://lfprojects.org.
+
+This project includes the ICD Schema developed by Symantec, a division of Broadcom.
+
+Licensed under the Apache 2 license.
+Refer to the Apache 2 license in the file LICENSE.

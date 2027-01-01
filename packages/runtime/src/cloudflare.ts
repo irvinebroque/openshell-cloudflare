@@ -632,7 +632,7 @@ export class OpenShellSandboxController {
         createLandlockUnavailableFinding({
           context: this.deviceContext,
           reason:
-            "Cloudflare Containers use Firecracker microVM isolation instead of Linux Landlock inside the guest",
+            "The dedicated microVM isolates the container. Guest Landlock rules are unavailable.",
         }),
       );
     }

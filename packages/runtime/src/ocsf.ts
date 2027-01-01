@@ -926,7 +926,7 @@ export function createLandlockUnavailableFinding(params: {
     dispositionId: 19,
     remediationDesc:
       params.remediation ??
-      "Rely on Cloudflare Container Firecracker microVM isolation or bake read-only mounts into the image.",
+      "Rely on the dedicated microVM boundary or bake read-only mounts into the image.",
   });
 }
 
