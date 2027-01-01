@@ -191,17 +191,28 @@ describe("Property-Based & Adversarial Security Fuzz Suite (fast-check)", () => 
 
         if (res.ok) {
           expect(res.path.startsWith("/")).toBe(true);
+          expect(res.encodedPath.startsWith("/")).toBe(true);
           const segments = res.path.split("/");
           expect(segments).not.toContain("..");
           expect(segments).not.toContain(".");
+
+          // Idempotence & double-encoding safety through WHATWG URL serialization:
+          const roundtripUrl = new URL("https://example.test");
+          roundtripUrl.pathname = res.encodedPath;
+          const reparsed = normalizeRequestPath(roundtripUrl.pathname, false);
+          expect(reparsed.ok).toBe(true);
+          if (reparsed.ok) {
+            expect(reparsed.path).toBe(res.path);
+          }
+          expect(roundtripUrl.pathname.toLowerCase()).not.toContain("%2f");
         }
       }),
       { numRuns: 350 },
     );
   });
 
-  it("Property 2 (Zero Secret Leakage): raw, percent-encoded, and base64 secrets never appear in OCSF events or error bodies", async () => {
-    const secretAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-";
+  it("Property 2 (Zero Secret Leakage): raw, percent-encoded (upper+lower), and base64 secrets never appear in OCSF events or error bodies", async () => {
+    const secretAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._~-/+=";
     const secretArb = fc
       .array(fc.constantFrom(...secretAlphabet.split("")), { minLength: 12, maxLength: 36 })
       .map((chars) => chars.join(""));
@@ -212,6 +223,9 @@ describe("Property-Based & Adversarial Security Fuzz Suite (fast-check)", () => 
     await fc.assert(
       fc.asyncProperty(secretArb, async (secret) => {
         const encodedSecret = encodeURIComponent(secret);
+        const encodedLowerSecret = encodedSecret.replaceAll(/%[0-9A-F]{2}/g, (m) =>
+          m.toLowerCase(),
+        );
         const base64Secret = btoa(secret);
 
         const engine = new OpenShellRuntimeEngine({
@@ -255,12 +269,14 @@ describe("Property-Based & Adversarial Security Fuzz Suite (fast-check)", () => 
           const eventsJson = JSON.stringify(decision.events);
           expect(eventsJson).not.toContain(secret);
           expect(eventsJson).not.toContain(encodedSecret);
+          expect(eventsJson).not.toContain(encodedLowerSecret);
           expect(eventsJson).not.toContain(base64Secret);
 
           const errBody = errBodies[i]!;
           if (errBody.length > 0) {
             expect(errBody).not.toContain(secret);
             expect(errBody).not.toContain(encodedSecret);
+            expect(errBody).not.toContain(encodedLowerSecret);
             expect(errBody).not.toContain(base64Secret);
           }
         }

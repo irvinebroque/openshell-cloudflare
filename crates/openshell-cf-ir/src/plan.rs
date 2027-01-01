@@ -174,29 +174,53 @@ pub fn map_resources_to_instance(options: &CompileOptions) -> ContainerInstanceI
 
 /// Compute a deterministic specificity score for endpoint selection ranking:
 /// exact host > single-label wildcard > multi-label wildcard > hostless,
-/// refined by path selector specificity.
+/// refined by host label/length specificity and clamped path specificity so
+/// long paths can never overflow host-tier ordering.
 #[must_use]
 pub fn compute_specificity_score(host: Option<&str>, path_selector: &str) -> i64 {
-    let host_score: i64 = match host.map(str::trim) {
+    let host_score: i64 = match host.map(|h| h.trim().trim_end_matches('.')) {
         None | Some("") => 0,
-        Some(h) if h.starts_with("**.") || h == "**" => 25_000,
-        Some(h) if h.contains('*') => 50_000,
-        Some(h) => 100_000 + i64::try_from(h.len()).unwrap_or(0),
+        Some(h) => {
+            let tier: i64 = if h.starts_with("**.") || h == "**" {
+                1_000_000_000
+            } else if h.contains('*') {
+                2_000_000_000
+            } else {
+                3_000_000_000
+            };
+            let non_wildcard_labels = h
+                .split('.')
+                .filter(|label| !label.is_empty() && *label != "*" && *label != "**")
+                .count()
+                .min(127);
+            let literal_bytes = h.bytes().filter(|&b| b != b'*').count().min(255);
+            tier + i64::try_from(non_wildcard_labels).unwrap_or(0) * 1_000_000
+                + i64::try_from(literal_bytes).unwrap_or(0) * 1_000
+        }
     };
 
     let trimmed_path = path_selector.trim();
     let path_score: i64 = if trimmed_path.is_empty() || trimmed_path == "**" || trimmed_path == "/**" {
         0
     } else {
-        let exact_bonus = if trimmed_path.contains('*') { 0 } else { 1_000 };
-        let literal_chars = trimmed_path.bytes().filter(|&b| b != b'*').count();
+        let exact_bonus: i64 = if trimmed_path.contains('*') {
+            0
+        } else {
+            500_000
+        };
+        let literal_chars = trimmed_path
+            .bytes()
+            .filter(|&b| b != b'*')
+            .count()
+            .min(4_000);
         let segments = trimmed_path
             .split('/')
             .filter(|s| !s.is_empty() && *s != "**" && *s != "*")
-            .count();
+            .count()
+            .min(1_000);
         exact_bonus
-            + i64::try_from(literal_chars * 10).unwrap_or(0)
-            + i64::try_from(segments * 50).unwrap_or(0)
+            + i64::try_from(segments).unwrap_or(0) * 200
+            + i64::try_from(literal_chars).unwrap_or(0) * 50
     };
 
     host_score + path_score
@@ -206,7 +230,11 @@ pub fn compute_specificity_score(host: Option<&str>, path_selector: &str) -> i64
 /// canonical effective policy document.
 #[must_use]
 pub fn compute_policy_hash(effective_doc: &PolicyDocument) -> String {
-    let canonical = serde_json::to_string(effective_doc).unwrap_or_default();
+    hash_serializable(effective_doc)
+}
+
+fn hash_serializable<T: serde::Serialize>(value: &T) -> String {
+    let canonical = serde_json::to_string(value).unwrap_or_default();
     let digest = Sha256::digest(canonical.as_bytes());
     let mut hex = String::with_capacity(64);
     for byte in digest {
@@ -301,6 +329,15 @@ pub fn compile_policy_document(
                 binaries,
             },
         );
+    }
+
+    let mut composed_violations = Vec::new();
+    crate::validate::validate_cross_endpoint_consistency(
+        &effective_doc.network_policies,
+        &mut composed_violations,
+    );
+    if !composed_violations.is_empty() {
+        return Err(CompileError::PolicyValidation(composed_violations));
     }
 
     // 3. Compile enforceable endpoints (filtering out unrepresentable protocols/targets)
@@ -512,17 +549,21 @@ pub fn compile_policy_document(
     trust_env.insert("GIT_SSL_CAINFO".to_owned(), replacement_ca.to_owned());
     trust_env.insert("REQUESTS_CA_BUNDLE".to_owned(), replacement_ca.to_owned());
 
-    // 8. Immutable startup section
+    // 8. Immutable startup section (sorted & deduplicated for cross-language hot-reload parity)
     let eff_fs = effective_doc.effective_filesystem_policy();
     let read_only: Vec<String> = eff_fs
         .read_only
         .iter()
         .map(|p| normalize_path(p))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
     let read_write: Vec<String> = eff_fs
         .read_write
         .iter()
         .map(|p| normalize_path(p))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
         .collect();
 
     let landlock_compat = match effective_doc
@@ -604,7 +645,20 @@ pub fn compile_policy_document(
         placeholder_env,
     };
 
-    let policy_hash = compute_policy_hash(&effective_doc);
+    let secrets_required: Vec<String> = secrets_set.into_iter().collect();
+    let federated_credentials: Vec<FederatedCredentialIr> = federated_map.into_values().collect();
+    let policy_hash = hash_serializable(&(
+        &effective_doc,
+        options.mode,
+        &immutable_startup,
+        &container,
+        &intercept_plan.intercepts,
+        &endpoints,
+        &middlewares,
+        &credentials,
+        &secrets_required,
+        &federated_credentials,
+    ));
 
     Ok(PolicyIR {
         ir_version: POLICY_IR_VERSION,
@@ -619,8 +673,8 @@ pub fn compile_policy_document(
         endpoints,
         middlewares,
         credentials,
-        secrets_required: secrets_set.into_iter().collect(),
-        federated_credentials: federated_map.into_values().collect(),
+        secrets_required,
+        federated_credentials,
         compatibility,
     })
 }
@@ -638,7 +692,6 @@ fn compile_endpoint(
         "graphql" => CompiledProtocol::Graphql,
         "mcp" => CompiledProtocol::Mcp,
         "json-rpc" => CompiledProtocol::JsonRpc,
-        "sql" => CompiledProtocol::Sql,
         _ => return None,
     };
 

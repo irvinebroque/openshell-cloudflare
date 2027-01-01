@@ -153,7 +153,7 @@
           "pathSelector": { "type": "string" },
           "specificityScore": { "type": "integer" },
           "allowedIps": { "type": "array", "items": { "type": "string" } },
-          "protocol": { "enum": ["http-l4", "rest", "graphql", "mcp", "json-rpc", "sql"] },
+          "protocol": { "enum": ["http-l4", "rest", "graphql", "mcp", "json-rpc"] },
           "enforcement": { "enum": ["audit", "enforce"] },
           "access": { "enum": ["read-only", "read-write", "full"] },
           "allowEncodedSlash": { "type": "boolean" },

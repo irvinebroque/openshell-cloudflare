@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 
-use openshell_policy_schema::{NetworkBinary, NetworkEndpoint};
+use openshell_policy_schema::{NetworkBinary, NetworkEndpoint, ParseLimits};
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{CredentialAuthStyle, FederatedProviderKind};
@@ -42,6 +42,7 @@ impl ProviderBinaryEntry {
 
 /// Discovery metadata block on a provider profile.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderDiscovery {
     #[serde(default)]
     pub credentials: Vec<String>,
@@ -49,6 +50,7 @@ pub struct ProviderDiscovery {
 
 /// Single credential specification in a provider profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderCredentialSpec {
     pub name: String,
     #[serde(default)]
@@ -77,6 +79,7 @@ pub struct ProviderCredentialSpec {
 
 /// Parsed `OpenShell` provider profile YAML (`providers/*.yaml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProviderProfile {
     pub id: String,
     #[serde(default)]
@@ -110,20 +113,40 @@ pub enum ProviderParseError {
     Schema(String),
 }
 
-/// Maximum provider YAML document size (4 MiB).
-const MAX_PROVIDER_YAML_BYTES: usize = 4 * 1024 * 1024;
+fn provider_parser_config() -> serde_yml::ParserConfig {
+    let limits = ParseLimits::default();
+    let mut config = serde_yml::ParserConfig::new();
+    config.max_document_length = limits.max_bytes;
+    config.max_depth = limits.max_depth;
+    config.max_events = limits.max_events;
+    config.max_nodes = limits.max_nodes;
+    config.max_total_scalar_bytes = limits.max_scalar_bytes;
+    config.max_alias_expansions = limits.max_alias_expansions;
+    config.max_mapping_keys = limits.max_mapping_keys;
+    config.max_sequence_length = limits.max_sequence_elements;
+    config.max_documents = limits.max_documents;
+    config.max_merge_keys = limits.max_merge_keys;
+    config.alias_anchor_ratio = limits.alias_anchor_ratio;
+    config.duplicate_key_policy = serde_yml::DuplicateKeyPolicy::Error;
+    config.merge_key_policy = serde_yml::MergeKeyPolicy::Error;
+    config
+}
 
-/// Parse a provider profile YAML string with bounded size and empty GraphQL
-/// `fields: []` detection.
+/// Parse a provider profile YAML string with upstream `ParseLimits` resource
+/// budgets, duplicate/merge key rejection, unknown-field rejection, and empty
+/// GraphQL `fields: []` detection.
 pub fn parse_provider_profile_yaml(source: &str) -> Result<ProviderProfile, ProviderParseError> {
-    if source.len() > MAX_PROVIDER_YAML_BYTES {
+    let limits = ParseLimits::default();
+    if source.len() > limits.max_bytes {
         return Err(ProviderParseError::Schema(format!(
-            "provider profile YAML exceeds {MAX_PROVIDER_YAML_BYTES}-byte limit"
+            "provider profile YAML exceeds {}-byte limit",
+            limits.max_bytes
         )));
     }
 
-    let value: serde_yml::Value =
-        serde_yml::from_str(source).map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
+    let config = provider_parser_config();
+    let value: serde_yml::Value = serde_yml::from_str_with_config(source, &config)
+        .map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
 
     if let Some(endpoints) = value.get("endpoints").and_then(serde_yml::Value::as_sequence) {
         for (idx, ep) in endpoints.iter().enumerate() {

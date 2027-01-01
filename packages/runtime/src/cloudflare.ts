@@ -39,8 +39,11 @@ export interface YamlPolicyCompiler {
 export const MAX_CLOUDFLARE_INTERCEPT_ENTRIES = 128;
 export const DEFAULT_MAX_POLICY_PAYLOAD_BYTES = 1024 * 1024;
 const POLICY_STORAGE_KEY = "openshell:policy_ir";
+const INTERCEPTS_STORAGE_KEY = "openshell:intercepts";
 const SNAPSHOTS_STORAGE_KEY = "openshell:snapshots";
 const DEFAULT_MAX_LOG_EVENTS = 1000;
+const MAX_EXEC_CONTROL_BODY_BYTES = 1024 * 1024;
+const MAX_SNAPSHOT_CONTROL_BODY_BYTES = 64 * 1024;
 
 const controlTextEncoder = new TextEncoder();
 const controlTextDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -57,6 +60,29 @@ function timingSafeStringEqual(a: string, b: string): boolean {
     diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
   }
   return diff === 0;
+}
+
+/**
+ * Constant-time `Authorization: Bearer <token>` verifier for `/_openshell/*`
+ * control routes. Prevents timing side channels and rejects empty tokens.
+ */
+export function verifyBearerTokenConstantTime(
+  authorizationHeader: string | null,
+  expectedToken: string,
+): boolean {
+  if (!authorizationHeader || expectedToken.trim().length === 0) {
+    return false;
+  }
+  const spaceIdx = authorizationHeader.indexOf(" ");
+  if (spaceIdx === -1) {
+    return false;
+  }
+  const scheme = authorizationHeader.slice(0, spaceIdx).toLowerCase();
+  const presented = authorizationHeader.slice(spaceIdx + 1).trim();
+  if (scheme !== "bearer" || presented.length === 0) {
+    return false;
+  }
+  return timingSafeStringEqual(presented, expectedToken);
 }
 
 function isRootUserSpec(user: string): boolean {
@@ -244,6 +270,9 @@ function isFetcherBinding(value: unknown): value is FetcherLike {
 
 function createEnvSecretResolver(env: WorkerEnvLike): SecretResolver {
   return async (secretName: string): Promise<string | undefined> => {
+    if (!Object.hasOwn(env, secretName)) {
+      return undefined;
+    }
     const raw = env[secretName];
     if (typeof raw === "string") {
       return raw;
@@ -256,11 +285,24 @@ function createEnvSecretResolver(env: WorkerEnvLike): SecretResolver {
   };
 }
 
-function extractEnvFederatedFetchers(env: WorkerEnvLike): Record<string, FederatedFetcher> {
+/**
+ * Extract ONLY the Cloudflare Federated Credential bindings explicitly declared
+ * in `ir.federatedCredentials` so unrelated Worker Service Bindings or Durable
+ * Object namespaces on `env` are never reachable as outbound fetchers.
+ */
+function extractEnvFederatedFetchers(
+  env: WorkerEnvLike,
+  ir: PolicyIR,
+): Record<string, FederatedFetcher> {
   const fetchers: Record<string, FederatedFetcher> = {};
-  for (const [key, value] of Object.entries(env)) {
+  const allowedBindings = new Set(ir.federatedCredentials.map((f) => f.binding));
+  for (const bindingName of allowedBindings) {
+    if (!Object.hasOwn(env, bindingName)) {
+      continue;
+    }
+    const value = env[bindingName];
     if (isFetcherBinding(value)) {
-      fetchers[key] = (req: Request) => value.fetch(req);
+      fetchers[bindingName] = (req: Request) => value.fetch(req);
     }
   }
   return fetchers;
@@ -283,7 +325,8 @@ export class OpenShellOutboundController {
       allowVmScopedBinaries: options.props.allowVmScopedBinaries,
       expectedSniHost: options.props.expectedSniHost,
       resolveSecret: options.resolveSecret ?? createEnvSecretResolver(options.env),
-      federatedFetchers: options.federatedFetchers ?? extractEnvFederatedFetchers(options.env),
+      federatedFetchers:
+        options.federatedFetchers ?? extractEnvFederatedFetchers(options.env, options.props.ir),
       upstreamFetch: options.upstreamFetch,
       onEvent: options.onEvent,
     });
@@ -353,6 +396,14 @@ export interface ImmutableStartupViolation {
   message: string;
 }
 
+export type HotReloadViolation =
+  | ImmutableStartupViolation
+  | {
+      code: "policy_incompatible";
+      path: "compatibility";
+      message: string;
+    };
+
 function stableJson(value: unknown): string {
   if (value === null || value === undefined) {
     return "null";
@@ -368,6 +419,10 @@ function stableJson(value: unknown): string {
   return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
 }
 
+function canonicalizeFsPaths(paths: readonly string[]): string[] {
+  return [...new Set(paths)].toSorted();
+}
+
 /**
  * Validate that startup-immutable sections (`filesystem`, `landlock`, `process`)
  * have not changed during a live policy hot reload.
@@ -377,7 +432,17 @@ export function validateImmutableStartupDiff(
   candidate: ImmutableStartupIr,
 ): ImmutableStartupViolation[] {
   const violations: ImmutableStartupViolation[] = [];
-  if (stableJson(current.filesystem) !== stableJson(candidate.filesystem)) {
+  const curFs = {
+    includeWorkdir: current.filesystem.includeWorkdir,
+    readOnly: canonicalizeFsPaths(current.filesystem.readOnly),
+    readWrite: canonicalizeFsPaths(current.filesystem.readWrite),
+  };
+  const candFs = {
+    includeWorkdir: candidate.filesystem.includeWorkdir,
+    readOnly: canonicalizeFsPaths(candidate.filesystem.readOnly),
+    readWrite: canonicalizeFsPaths(candidate.filesystem.readWrite),
+  };
+  if (stableJson(curFs) !== stableJson(candFs)) {
     violations.push({
       code: "immutable_filesystem",
       path: "filesystem",
@@ -391,7 +456,15 @@ export function validateImmutableStartupDiff(
       message: "landlock compatibility is startup-immutable and cannot be modified via hot reload",
     });
   }
-  if (stableJson(current.process) !== stableJson(candidate.process)) {
+  const curProc = {
+    runAsUser: current.process.runAsUser || "sandbox",
+    runAsGroup: current.process.runAsGroup || "sandbox",
+  };
+  const candProc = {
+    runAsUser: candidate.process.runAsUser || "sandbox",
+    runAsGroup: candidate.process.runAsGroup || "sandbox",
+  };
+  if (stableJson(curProc) !== stableJson(candProc)) {
     violations.push({
       code: "immutable_process",
       path: "process",
@@ -420,7 +493,7 @@ export interface EnsureStartedOptions {
 export interface HotReloadResult {
   ok: boolean;
   ir: PolicyIR;
-  violations: ImmutableStartupViolation[];
+  violations: HotReloadViolation[];
   event: OcsfEvent;
 }
 
@@ -457,7 +530,7 @@ export interface OpenShellSandboxControllerOptions {
   allowVmScopedBinaries?: boolean;
 }
 
-interface RegisteredInterceptRecord {
+interface PersistedInterceptRecord {
   kind: "http" | "all-http" | "https";
   target?: string;
   entriesUsed: number;
@@ -485,13 +558,59 @@ function interceptKey(kind: "http" | "all-http" | "https", target?: string): str
   return `${kind}:${target ?? "*"}`;
 }
 
+function extractExpectedSniHost(
+  kind: "http" | "all-http" | "https",
+  target: string | undefined,
+): string | undefined {
+  if (kind !== "https" || !target) {
+    return undefined;
+  }
+  const trimmed = target.trim();
+  if (trimmed.length === 0 || trimmed.includes("*")) {
+    return undefined;
+  }
+  let hostPart = trimmed;
+  if (hostPart.startsWith("[")) {
+    const close = hostPart.indexOf("]");
+    if (close === -1) {
+      return undefined;
+    }
+    hostPart = hostPart.slice(1, close);
+  } else {
+    const colon = hostPart.indexOf(":");
+    if (colon !== -1) {
+      hostPart = hostPart.slice(0, colon);
+    }
+  }
+  const normalized = hostPart.replace(/\.+$/, "").toLowerCase();
+  if (normalized.length === 0 || isIpLiteral(normalized)) {
+    return undefined;
+  }
+  return normalized;
+}
+
+function isPersistedInterceptRecord(value: unknown): value is PersistedInterceptRecord {
+  if (value === null || typeof value !== "object") {
+    return false;
+  }
+  const r = value as Record<string, unknown>;
+  return (
+    (r.kind === "http" || r.kind === "all-http" || r.kind === "https") &&
+    (r.target === undefined || typeof r.target === "string") &&
+    typeof r.entriesUsed === "number" &&
+    Number.isInteger(r.entriesUsed) &&
+    r.entriesUsed > 0 &&
+    (r.source === "custom" || r.source === "policy")
+  );
+}
+
 /**
  * Durable Object controller managing a Cloudflare Container under `PolicyIR`:
  * - First-match intercept ordering (`customIntercepts` before `ir.intercepts`, <= 128 entries)
  * - Fail-closed `start({ enableInternet: false })` with trust & placeholder env
- * - `onDurableObjectWake()` restoring `setInactivityTimeout()` & persisted `PolicyIR`
+ * - `onDurableObjectWake()` restoring `setInactivityTimeout()`, persisted `PolicyIR`, and intercept ledger
  * - `exec()` auto-injecting `trustEnv` + `placeholderEnv` and enforcing non-root policy user
- * - `hotReloadPolicy()` verifying `immutableStartup`, re-binding removed hosts, and emitting OCSF `5019`
+ * - Serialized `hotReloadPolicy()` verifying `immutableStartup`, re-binding removed hosts with rollback, and emitting OCSF `5019`
  * - Authenticated `/_openshell/{status,policy,logs,exec,snapshot}` control routes (JSON IR or Wasm YAML)
  */
 export class OpenShellSandboxController {
@@ -510,7 +629,8 @@ export class OpenShellSandboxController {
 
   private activeIr: PolicyIR;
   private readonly logs: OcsfEvent[] = [];
-  private readonly registeredIntercepts = new Map<string, RegisteredInterceptRecord>();
+  private readonly registeredIntercepts = new Map<string, PersistedInterceptRecord>();
+  private opChain: Promise<void> = Promise.resolve();
 
   constructor(options: OpenShellSandboxControllerOptions) {
     assertValidPolicyIR(options.ir);
@@ -533,6 +653,15 @@ export class OpenShellSandboxController {
     this.allowVmScopedBinaries = options.allowVmScopedBinaries ?? true;
   }
 
+  private enqueueOp<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.opChain.then(fn, fn);
+    this.opChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   getActivePolicyIR(): PolicyIR {
     return this.activeIr;
   }
@@ -551,8 +680,8 @@ export class OpenShellSandboxController {
 
   getInterceptEntriesUsed(): number {
     let total = 0;
-    for (const record of this.registeredIntercepts.values()) {
-      total += record.entriesUsed;
+    for (const rec of this.registeredIntercepts.values()) {
+      total += rec.entriesUsed;
     }
     return total;
   }
@@ -564,13 +693,14 @@ export class OpenShellSandboxController {
     return this.ctx.container;
   }
 
-  private buildOutboundProps(): OutboundControllerProps {
+  private buildOutboundProps(expectedSniHost?: string): OutboundControllerProps {
     return {
       ir: this.activeIr,
       sandboxId: this.sandboxId,
       sandboxName: this.sandboxName,
       hostname: this.deviceContext.hostname,
       allowVmScopedBinaries: this.allowVmScopedBinaries,
+      ...(expectedSniHost ? { expectedSniHost } : {}),
     };
   }
 
@@ -582,11 +712,30 @@ export class OpenShellSandboxController {
     return { ...this.activeIr.container.trustEnv, ...placeholderEnv, ...extra };
   }
 
+  private async persistRegisteredIntercepts(): Promise<void> {
+    await this.ctx.storage.put(INTERCEPTS_STORAGE_KEY, [...this.registeredIntercepts.values()]);
+  }
+
+  private createBindingForTarget(
+    kind: "http" | "all-http" | "https",
+    target: string | undefined,
+    cachedWildcardBinding: { current?: FetcherLike },
+  ): FetcherLike {
+    const expectedSniHost = extractExpectedSniHost(kind, target);
+    if (expectedSniHost) {
+      return this.createOutboundBinding(this.buildOutboundProps(expectedSniHost));
+    }
+    if (!cachedWildcardBinding.current) {
+      cachedWildcardBinding.current = this.createOutboundBinding(this.buildOutboundProps());
+    }
+    return cachedWildcardBinding.current;
+  }
+
   private async registerIntercepts(
     container: ContainerBinding,
     customIntercepts: CustomInterceptSpec[] = [],
+    includeRevokedPolicyTargets = false,
   ): Promise<void> {
-    const outboundBinding = this.createOutboundBinding(this.buildOutboundProps());
     const planned = new Map<string, number>();
     for (const [k, rec] of this.registeredIntercepts.entries()) {
       planned.set(k, rec.entriesUsed);
@@ -618,18 +767,22 @@ export class OpenShellSandboxController {
       this.activeIr.intercepts.map((entry) => interceptKey(entry.kind, entry.target)),
     );
 
-    // Re-bind previously registered policy targets that were removed in a hot-reload
-    // so stale outbound bindings (carrying an older PolicyIR in ctx.props) cannot
-    // continue allowing revoked hosts.
-    const revokedPolicyTargets: RegisteredInterceptRecord[] = [];
-    for (const [k, rec] of this.registeredIntercepts.entries()) {
-      if (rec.source === "policy" && !activePolicyKeys.has(k)) {
-        revokedPolicyTargets.push(rec);
+    // Re-bind previously registered policy targets removed by hot-reload so
+    // revoked Exact hosts or extra ports immediately enforce the new PolicyIR
+    // (403 default-deny) instead of retaining stale `props.ir`.
+    const revokedPolicyTargets: PersistedInterceptRecord[] = [];
+    if (includeRevokedPolicyTargets) {
+      for (const [k, rec] of this.registeredIntercepts.entries()) {
+        if (rec.source === "policy" && !activePolicyKeys.has(k)) {
+          revokedPolicyTargets.push(rec);
+        }
       }
     }
 
+    const wildcardCache: { current?: FetcherLike } = {};
+
     // Strict first-match ordering: custom intercepts first, then active PolicyIR intercepts,
-    // then revoked policy targets rebound to the latest deny-by-default outboundBinding.
+    // then revoked policy targets (re-bound to the new PolicyIR for immediate denial).
     const steps: Array<() => Promise<void>> = [
       ...customIntercepts.map(
         (custom) => () =>
@@ -642,28 +795,28 @@ export class OpenShellSandboxController {
             "custom",
           ),
       ),
-      ...this.activeIr.intercepts.map(
-        (entry) => () =>
-          this.applyIntercept(
-            container,
-            entry.kind,
-            entry.target,
-            outboundBinding,
-            estimateInterceptEntries(entry),
-            "policy",
-          ),
-      ),
-      ...revokedPolicyTargets.map(
-        (revoked) => () =>
-          this.applyIntercept(
-            container,
-            revoked.kind,
-            revoked.target,
-            outboundBinding,
-            revoked.entriesUsed,
-            "policy",
-          ),
-      ),
+      ...this.activeIr.intercepts.map((entry) => async () => {
+        const binding = this.createBindingForTarget(entry.kind, entry.target, wildcardCache);
+        await this.applyIntercept(
+          container,
+          entry.kind,
+          entry.target,
+          binding,
+          estimateInterceptEntries(entry),
+          "policy",
+        );
+      }),
+      ...revokedPolicyTargets.map((revoked) => async () => {
+        const binding = this.createBindingForTarget(revoked.kind, revoked.target, wildcardCache);
+        await this.applyIntercept(
+          container,
+          revoked.kind,
+          revoked.target,
+          binding,
+          revoked.entriesUsed,
+          "policy",
+        );
+      }),
     ];
 
     await steps.reduce<Promise<void>>((chain, run) => chain.then(run), Promise.resolve());
@@ -691,64 +844,70 @@ export class OpenShellSandboxController {
   }
 
   async ensureStarted(opts?: EnsureStartedOptions): Promise<void> {
-    const container = this.getContainerOrThrow();
-    if (container.running) {
-      return;
-    }
+    return this.enqueueOp(async () => {
+      const container = this.getContainerOrThrow();
+      if (container.running) {
+        return;
+      }
 
-    this.registeredIntercepts.clear();
-    await this.registerIntercepts(container, opts?.customIntercepts);
+      this.registeredIntercepts.clear();
+      await this.registerIntercepts(container, opts?.customIntercepts, false);
+      await this.persistRegisteredIntercepts();
 
-    const resolvedImage =
-      opts?.image ??
-      (container.images && this.activeIr.container.image in container.images
-        ? container.images[this.activeIr.container.image]
-        : undefined) ??
-      this.activeIr.container.image;
+      const resolvedImage =
+        opts?.image ??
+        (container.images && Object.hasOwn(container.images, this.activeIr.container.image)
+          ? container.images[this.activeIr.container.image]
+          : undefined) ??
+        (container.images && Object.hasOwn(container.images, "sandbox")
+          ? container.images.sandbox
+          : undefined) ??
+        this.activeIr.container.image;
 
-    const baseOpts = {
-      enableInternet: false as const,
-      env: this.buildMergedEnv(opts?.extraEnv),
-      instance: this.activeIr.container.instance,
-      ...(opts?.entrypoint ? { entrypoint: opts.entrypoint } : {}),
-      ...(opts?.labels ? { labels: opts.labels } : {}),
-    };
+      const baseOpts = {
+        enableInternet: false as const,
+        env: this.buildMergedEnv(opts?.extraEnv),
+        instance: this.activeIr.container.instance,
+        ...(opts?.entrypoint ? { entrypoint: opts.entrypoint } : {}),
+        ...(opts?.labels ? { labels: opts.labels } : {}),
+      };
 
-    if (opts?.containerSnapshot) {
-      container.start({ ...baseOpts, containerSnapshot: opts.containerSnapshot });
-    } else {
-      container.start({ ...baseOpts, image: resolvedImage });
-    }
+      if (opts?.containerSnapshot) {
+        container.start({ ...baseOpts, containerSnapshot: opts.containerSnapshot });
+      } else {
+        container.start({ ...baseOpts, image: resolvedImage });
+      }
 
-    await container.setInactivityTimeout(this.activeIr.container.inactivityTimeoutMs);
+      await container.setInactivityTimeout(this.activeIr.container.inactivityTimeoutMs);
 
-    this.recordEvent(
-      createConfigStateChangeEvent({
-        context: this.deviceContext,
-        state: "enabled",
-        stateId: 2,
-        message: `OpenShell sandbox started with policy generation ${this.activeIr.generation}`,
-        activeGeneration: this.activeIr.generation,
-        policyHash: this.activeIr.policyHash,
-      }),
-    );
-
-    const landlockDegraded = this.activeIr.compatibility.findings.some(
-      (f) =>
-        f.tier === "degraded" &&
-        (f.id.includes("landlock") ||
-          f.policyPath.startsWith("landlock") ||
-          f.feature.toLowerCase().includes("landlock")),
-    );
-    if (landlockDegraded) {
       this.recordEvent(
-        createLandlockUnavailableFinding({
+        createConfigStateChangeEvent({
           context: this.deviceContext,
-          reason:
-            "The dedicated microVM isolates the container. Guest Landlock rules are unavailable.",
+          state: "enabled",
+          stateId: 2,
+          message: `OpenShell sandbox started with policy generation ${this.activeIr.generation}`,
+          activeGeneration: this.activeIr.generation,
+          policyHash: this.activeIr.policyHash,
         }),
       );
-    }
+
+      const landlockDegraded = this.activeIr.compatibility.findings.some(
+        (f) =>
+          f.tier === "degraded" &&
+          (f.id.includes("landlock") ||
+            f.policyPath.startsWith("landlock") ||
+            f.feature.toLowerCase().includes("landlock")),
+      );
+      if (landlockDegraded) {
+        this.recordEvent(
+          createLandlockUnavailableFinding({
+            context: this.deviceContext,
+            reason:
+              "The dedicated microVM isolates the container. Guest Landlock rules are unavailable.",
+          }),
+        );
+      }
+    });
   }
 
   async onDurableObjectWake(): Promise<void> {
@@ -758,6 +917,16 @@ export class OpenShellSandboxController {
         assertValidPolicyIR(persisted);
         if (persisted.generation >= this.activeIr.generation) {
           this.activeIr = persisted;
+        }
+      }
+      const persistedIntercepts =
+        await this.ctx.storage.get<PersistedInterceptRecord[]>(INTERCEPTS_STORAGE_KEY);
+      if (Array.isArray(persistedIntercepts)) {
+        this.registeredIntercepts.clear();
+        for (const rec of persistedIntercepts) {
+          if (isPersistedInterceptRecord(rec)) {
+            this.registeredIntercepts.set(interceptKey(rec.kind, rec.target), rec);
+          }
         }
       }
       if (this.ctx.container?.running) {
@@ -844,60 +1013,79 @@ export class OpenShellSandboxController {
   }
 
   async hotReloadPolicy(candidateIr: PolicyIR): Promise<HotReloadResult> {
-    assertValidPolicyIR(candidateIr);
-    const violations = validateImmutableStartupDiff(
-      this.activeIr.immutableStartup,
-      candidateIr.immutableStartup,
-    );
+    return this.enqueueOp(async () => {
+      assertValidPolicyIR(candidateIr);
+      const violations: HotReloadViolation[] = validateImmutableStartupDiff(
+        this.activeIr.immutableStartup,
+        candidateIr.immutableStartup,
+      );
 
-    if (violations.length > 0) {
+      if (!candidateIr.compatibility.compatible) {
+        violations.push({
+          code: "policy_incompatible",
+          path: "compatibility",
+          message:
+            "candidate PolicyIR is marked incompatible with Cloudflare Containers and cannot be hot-reloaded",
+        });
+      }
+
+      if (violations.length > 0) {
+        const event = createConfigStateChangeEvent({
+          context: this.deviceContext,
+          state: "retained_last_valid",
+          stateId: 99,
+          severityId: 3,
+          statusId: 2,
+          message: `Policy hot reload rejected (${violations.length} violation(s)); retained generation ${this.activeIr.generation}`,
+          statusDetail: violations.map((v) => v.code).join(","),
+          activeGeneration: this.activeIr.generation,
+          policyHash: this.activeIr.policyHash,
+          candidatePolicyHash: candidateIr.policyHash,
+          extraUnmapped: { violations },
+        });
+        this.recordEvent(event);
+        return { ok: false, ir: this.activeIr, violations, event };
+      }
+
+      const nextIr: PolicyIR = {
+        ...candidateIr,
+        generation: Math.max(this.activeIr.generation + 1, candidateIr.generation),
+      };
+      const prevIr = this.activeIr;
+      const prevIntercepts = new Map(this.registeredIntercepts);
+      this.activeIr = nextIr;
+
+      if (this.ctx.container?.running) {
+        try {
+          await this.registerIntercepts(this.ctx.container, [], true);
+        } catch (err) {
+          this.activeIr = prevIr;
+          this.registeredIntercepts.clear();
+          for (const [k, rec] of prevIntercepts.entries()) {
+            this.registeredIntercepts.set(k, rec);
+          }
+          // Best-effort rollback of any targets already rebound to nextIr
+          await this.registerIntercepts(this.ctx.container, [], true).catch(() => {});
+          throw err;
+        }
+        await this.persistRegisteredIntercepts();
+      }
+
+      await this.ctx.storage.put(POLICY_STORAGE_KEY, nextIr);
+
       const event = createConfigStateChangeEvent({
         context: this.deviceContext,
-        state: "retained_last_valid",
-        stateId: 99,
-        severityId: 3,
-        statusId: 2,
-        message: `Policy hot reload rejected (${violations.length} violation(s)); retained generation ${this.activeIr.generation}`,
-        statusDetail: violations.map((v) => v.code).join(","),
-        activeGeneration: this.activeIr.generation,
-        policyHash: this.activeIr.policyHash,
-        candidatePolicyHash: candidateIr.policyHash,
-        extraUnmapped: { violations },
+        state: "enabled",
+        stateId: 2,
+        severityId: 1,
+        statusId: 1,
+        message: `Policy hot-reloaded to generation ${nextIr.generation}`,
+        activeGeneration: nextIr.generation,
+        policyHash: nextIr.policyHash,
       });
       this.recordEvent(event);
-      return { ok: false, ir: this.activeIr, violations, event };
-    }
-
-    const nextIr: PolicyIR = {
-      ...candidateIr,
-      generation: Math.max(this.activeIr.generation + 1, candidateIr.generation),
-    };
-    const prevIr = this.activeIr;
-    this.activeIr = nextIr;
-
-    if (this.ctx.container?.running) {
-      try {
-        await this.registerIntercepts(this.ctx.container);
-      } catch (err) {
-        this.activeIr = prevIr;
-        throw err;
-      }
-    }
-
-    await this.ctx.storage.put(POLICY_STORAGE_KEY, nextIr);
-
-    const event = createConfigStateChangeEvent({
-      context: this.deviceContext,
-      state: "enabled",
-      stateId: 2,
-      severityId: 1,
-      statusId: 1,
-      message: `Policy hot-reloaded to generation ${nextIr.generation}`,
-      activeGeneration: nextIr.generation,
-      policyHash: nextIr.policyHash,
+      return { ok: true, ir: nextIr, violations: [], event };
     });
-    this.recordEvent(event);
-    return { ok: true, ir: nextIr, violations: [], event };
   }
 
   async handleControlRequest(request: Request): Promise<Response> {
@@ -967,8 +1155,11 @@ export class OpenShellSandboxController {
           options: {
             mode: this.activeIr.mode,
             allowVmScopedBinaries: this.allowVmScopedBinaries,
+            enableHotReload: this.activeIr.compatibility.interceptBudget.strategy === "wildcard",
             appName: this.activeIr.appName,
             image: this.activeIr.container.image,
+            dockerfile: this.activeIr.container.dockerfile,
+            instance: this.activeIr.container.instance,
             workdir: this.activeIr.container.workdir,
             compatibilityDate: this.activeIr.compatibilityDate,
             inactivityTimeoutMs: this.activeIr.container.inactivityTimeoutMs,
@@ -1027,8 +1218,20 @@ export class OpenShellSandboxController {
         );
       }
 
+      if (!candidate.compatibility.compatible) {
+        return Response.json(
+          {
+            ok: false,
+            error: "policy_incompatible",
+            compatibility: candidate.compatibility,
+          },
+          { status: 422 },
+        );
+      }
+
       const res = await this.hotReloadPolicy(candidate);
       if (!res.ok) {
+        const status = res.violations.some((v) => v.code === "policy_incompatible") ? 422 : 409;
         return Response.json(
           {
             ok: false,
@@ -1036,7 +1239,7 @@ export class OpenShellSandboxController {
             policyHash: res.ir.policyHash,
             violations: res.violations,
           },
-          { status: 409 },
+          { status },
         );
       }
       return Response.json({
@@ -1073,9 +1276,19 @@ export class OpenShellSandboxController {
     }
 
     if (path === "/_openshell/exec" && method === "POST") {
+      const bodyRead = await readBoundedUtf8Body(request, MAX_EXEC_CONTROL_BODY_BYTES);
+      if (!bodyRead.ok) {
+        return Response.json(
+          {
+            error: "payload_too_large",
+            message: `Exec request exceeds ${MAX_EXEC_CONTROL_BODY_BYTES}-byte limit`,
+          },
+          { status: 413 },
+        );
+      }
       let body: unknown;
       try {
-        body = await request.json();
+        body = JSON.parse(bodyRead.text) as unknown;
       } catch {
         return Response.json(
           { error: "invalid_json", message: "Request body must be valid JSON" },
@@ -1128,11 +1341,20 @@ export class OpenShellSandboxController {
 
     if (path === "/_openshell/snapshot" && method === "POST") {
       const container = this.getContainerOrThrow();
+      const bodyRead = await readBoundedUtf8Body(request, MAX_SNAPSHOT_CONTROL_BODY_BYTES);
+      if (!bodyRead.ok) {
+        return Response.json(
+          {
+            error: "payload_too_large",
+            message: `Snapshot request exceeds ${MAX_SNAPSHOT_CONTROL_BODY_BYTES}-byte limit`,
+          },
+          { status: 413 },
+        );
+      }
       let name: string | undefined;
       try {
-        const text = await request.text();
-        if (text.trim().length > 0) {
-          const parsed = JSON.parse(text) as { name?: unknown };
+        if (bodyRead.text.trim().length > 0) {
+          const parsed = JSON.parse(bodyRead.text) as { name?: unknown };
           if (typeof parsed.name === "string" && parsed.name.length > 0) {
             name = parsed.name;
           }

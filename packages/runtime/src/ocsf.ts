@@ -269,16 +269,6 @@ const CLASS_SHORTHAND_PREFIX: Record<OcsfClassUid, string> = {
 
 const CANONICAL_PLACEHOLDER_PREFIX = "openshell:resolve:env:";
 const ALIAS_PLACEHOLDER_MARKER = "OPENSHELL-RESOLVE-ENV-";
-const ENCODED_CANONICAL_PREFIX = "openshell%3aresolve%3aenv%3a";
-const ENCODED_ALIAS_MARKERS = [
-  "openshell%2dresolve%2denv%2d",
-  "openshell%2dresolve-env%2d",
-  "openshell%2dresolve%2denv-",
-  "openshell%2dresolve-env-",
-  "openshell-resolve%2denv%2d",
-  "openshell-resolve%2denv-",
-  "openshell-resolve-env%2d",
-] as const;
 
 function isScrubStopCode(code: number): boolean {
   if (code <= 0x20 || code === 0x7f) {
@@ -320,107 +310,267 @@ function isScrubAliasPrefixCode(code: number): boolean {
   );
 }
 
+const ocsfTextEncoder = new TextEncoder();
+
+function encodeBase64Utf8Ocsf(text: string): string {
+  const bytes = ocsfTextEncoder.encode(text);
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    binary += String.fromCharCode(bytes[i]!);
+  }
+  return btoa(binary);
+}
+
+function isAsciiHexVal(code: number): number {
+  if (code >= 0x30 && code <= 0x39) {
+    return code - 0x30;
+  }
+  if (code >= 0x41 && code <= 0x46) {
+    return code - 0x41 + 10;
+  }
+  if (code >= 0x61 && code <= 0x66) {
+    return code - 0x61 + 10;
+  }
+  return -1;
+}
+
+// Lowercase bytes for `openshell<sep>resolve<sep>env<sep>` where `<sep>` at
+// indices 9, 17, 21 is either `:` (0x3a, canonical) or `-` (0x2d, alias).
+const ENCODED_MARKER_BYTES = [
+  0x6f, 0x70, 0x65, 0x6e, 0x73, 0x68, 0x65, 0x6c, 0x6c, 0x00, 0x72, 0x65, 0x73, 0x6f, 0x6c, 0x76,
+  0x65, 0x00, 0x65, 0x6e, 0x76, 0x00,
+] as const;
+
+/**
+ * Match a raw or arbitrarily `%XX`-encoded `openshell:resolve:env:` or
+ * `openshell-resolve-env-` marker starting at `start`.
+ * Returns `> 0` (end index) for canonical, `< 0` (`-end index`) for alias,
+ * or `0` on mismatch, with zero heap allocations.
+ */
+function matchEncodedMarkerAt(input: string, start: number, len: number): number {
+  let pos = start;
+  let sep = 0;
+  for (let k = 0; k < 22; k += 1) {
+    if (pos >= len) {
+      return 0;
+    }
+    let b = input.charCodeAt(pos);
+    if (b === 0x25 && pos + 2 < len) {
+      const hi = isAsciiHexVal(input.charCodeAt(pos + 1));
+      const lo = isAsciiHexVal(input.charCodeAt(pos + 2));
+      if (hi !== -1 && lo !== -1) {
+        b = (hi << 4) | lo;
+        pos += 3;
+      } else {
+        pos += 1;
+      }
+    } else {
+      pos += 1;
+    }
+    if (b >= 0x41 && b <= 0x5a) {
+      b += 32;
+    }
+    if (k === 9) {
+      if (b !== 0x3a && b !== 0x2d) {
+        return 0;
+      }
+      sep = b;
+    } else if (k === 17 || k === 21) {
+      if (b !== sep) {
+        return 0;
+      }
+    } else if (b !== ENCODED_MARKER_BYTES[k]) {
+      return 0;
+    }
+  }
+  return sep === 0x3a ? pos : -pos;
+}
+
 function scrubPlaceholdersLinear(input: string): string {
-  const hasRaw =
-    input.includes(CANONICAL_PLACEHOLDER_PREFIX) || input.includes(ALIAS_PLACEHOLDER_MARKER);
+  const len = input.length;
   const hasPct = input.includes("%");
-  if (!hasRaw && !hasPct) {
-    return input;
-  }
-
-  const ranges: Array<[number, number]> = [];
-
-  if (hasRaw) {
-    let idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX);
-    while (idx !== -1) {
-      let end = idx + CANONICAL_PLACEHOLDER_PREFIX.length;
-      while (end < input.length && !isScrubStopCode(input.charCodeAt(end))) {
-        end += 1;
-      }
-      ranges.push([idx, end]);
-      idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX, end);
+  if (!hasPct) {
+    const hasCanon = input.includes(CANONICAL_PLACEHOLDER_PREFIX);
+    const hasAlias = input.includes(ALIAS_PLACEHOLDER_MARKER);
+    if (!hasCanon && !hasAlias) {
+      return input;
     }
 
-    idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER);
-    while (idx !== -1) {
-      let start = idx;
-      while (start > 0 && isScrubAliasPrefixCode(input.charCodeAt(start - 1))) {
-        start -= 1;
+    const canonStarts: number[] = [];
+    const canonEnds: number[] = [];
+    if (hasCanon) {
+      let idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX);
+      while (idx !== -1) {
+        let end = idx + CANONICAL_PLACEHOLDER_PREFIX.length;
+        while (end < len && !isScrubStopCode(input.charCodeAt(end))) {
+          end += 1;
+        }
+        canonStarts.push(idx);
+        canonEnds.push(end);
+        idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX, end);
       }
-      let end = idx + ALIAS_PLACEHOLDER_MARKER.length;
-      while (end < input.length && !isScrubStopCode(input.charCodeAt(end))) {
-        end += 1;
-      }
-      ranges.push([start, end]);
-      idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER, end);
-    }
-  }
-
-  if (hasPct) {
-    const lower = input.toLowerCase();
-    let idx = lower.indexOf(ENCODED_CANONICAL_PREFIX);
-    while (idx !== -1) {
-      let end = idx + ENCODED_CANONICAL_PREFIX.length;
-      while (end < input.length && !isScrubStopCode(input.charCodeAt(end))) {
-        end += 1;
-      }
-      ranges.push([idx, end]);
-      idx = lower.indexOf(ENCODED_CANONICAL_PREFIX, end);
     }
 
-    for (const marker of ENCODED_ALIAS_MARKERS) {
-      let mIdx = lower.indexOf(marker);
-      while (mIdx !== -1) {
-        let start = mIdx;
+    const aliasStarts: number[] = [];
+    const aliasEnds: number[] = [];
+    if (hasAlias) {
+      let idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER);
+      while (idx !== -1) {
+        let start = idx;
         while (start > 0 && isScrubAliasPrefixCode(input.charCodeAt(start - 1))) {
           start -= 1;
         }
-        let end = mIdx + marker.length;
-        while (end < input.length && !isScrubStopCode(input.charCodeAt(end))) {
+        let end = idx + ALIAS_PLACEHOLDER_MARKER.length;
+        while (end < len && !isScrubStopCode(input.charCodeAt(end))) {
           end += 1;
         }
-        ranges.push([start, end]);
-        mIdx = lower.indexOf(marker, end);
+        aliasStarts.push(start);
+        aliasEnds.push(end);
+        idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER, end);
       }
     }
+
+    return applyMergedScrubRanges(input, canonStarts, canonEnds, aliasStarts, aliasEnds);
   }
 
-  if (ranges.length === 0) {
+  // Single-pass zero-allocation scanner that matches raw or partially/fully
+  // `%XX`-encoded canonical and alias placeholder markers directly on `input`.
+  let parts: string[] | null = null;
+  let cursor = 0;
+  let i = 0;
+  while (i < len) {
+    const c = input.charCodeAt(i);
+    if (c !== 0x6f && c !== 0x4f) {
+      if (c !== 0x25 || i + 2 >= len) {
+        i += 1;
+        continue;
+      }
+      const hi = isAsciiHexVal(input.charCodeAt(i + 1));
+      const lo = isAsciiHexVal(input.charCodeAt(i + 2));
+      if (hi === -1 || lo === -1) {
+        i += 1;
+        continue;
+      }
+      const decoded = (hi << 4) | lo;
+      if (decoded !== 0x6f && decoded !== 0x4f) {
+        i += 3;
+        continue;
+      }
+    }
+
+    const matched = matchEncodedMarkerAt(input, i, len);
+    if (matched === 0) {
+      i += c === 0x25 ? 3 : 1;
+      continue;
+    }
+
+    const isAlias = matched < 0;
+    let matchStart = i;
+    if (isAlias) {
+      while (matchStart > cursor && isScrubAliasPrefixCode(input.charCodeAt(matchStart - 1))) {
+        matchStart -= 1;
+      }
+    }
+    let end = isAlias ? -matched : matched;
+    while (end < len && !isScrubStopCode(input.charCodeAt(end))) {
+      end += 1;
+    }
+
+    if (parts === null) {
+      parts = [];
+    }
+    if (matchStart > cursor) {
+      parts.push(input.slice(cursor, matchStart));
+    }
+    parts.push("[CREDENTIAL]");
+    cursor = end;
+    i = end;
+  }
+
+  if (parts === null) {
+    return input;
+  }
+  if (cursor < len) {
+    parts.push(input.slice(cursor));
+  }
+  return parts.join("");
+}
+
+function applyMergedScrubRanges(
+  input: string,
+  aStarts: readonly number[],
+  aEnds: readonly number[],
+  bStarts: readonly number[],
+  bEnds: readonly number[],
+): string {
+  const aLen = aStarts.length;
+  const bLen = bStarts.length;
+  if (aLen === 0 && bLen === 0) {
     return input;
   }
 
-  ranges.sort((a, b) => a[0] - b[0] || b[1] - a[1]);
-  let out = "";
+  const parts: string[] = [];
+  let i = 0;
+  let j = 0;
   let cursor = 0;
-  for (const [start, end] of ranges) {
+
+  while (i < aLen || j < bLen) {
+    let start: number;
+    let end: number;
+    const takeA =
+      j >= bLen ||
+      (i < aLen &&
+        ((aStarts[i] ?? 0) < (bStarts[j] ?? 0) ||
+          ((aStarts[i] ?? 0) === (bStarts[j] ?? 0) && (aEnds[i] ?? 0) >= (bEnds[j] ?? 0))));
+    if (takeA) {
+      start = aStarts[i]!;
+      end = aEnds[i]!;
+      i += 1;
+    } else {
+      start = bStarts[j]!;
+      end = bEnds[j]!;
+      j += 1;
+    }
     if (start < cursor) {
       continue;
     }
-    out += input.slice(cursor, start) + "[CREDENTIAL]";
+    parts.push(input.slice(cursor, start), "[CREDENTIAL]");
     cursor = end;
   }
-  out += input.slice(cursor);
-  return out;
+
+  parts.push(input.slice(cursor));
+  return parts.join("");
 }
 
 /**
- * Strictly linear-time scrubber removing resolved credential values (raw and
- * percent-encoded) and raw/encoded OpenShell placeholders so zero secrets,
- * placeholders, or env keys leak into any OCSF field.
+ * Strictly linear-time scrubber removing resolved credential values (raw,
+ * Base64-encoded, and uppercase/lowercase percent-encoded) and raw/encoded
+ * OpenShell placeholders so zero secrets, placeholders, or env keys leak into
+ * any OCSF field.
  */
 export function scrubSensitiveText(text: string, resolvedSlots?: readonly string[]): string {
   let clean = text;
   if (resolvedSlots && resolvedSlots.length > 0) {
-    const sorted = resolvedSlots
-      .filter((s) => s.length > 0)
-      .toSorted((a, b) => b.length - a.length);
-    for (const slot of sorted) {
-      if (clean.includes(slot)) {
-        clean = clean.split(slot).join("[CREDENTIAL]");
+    const variants = new Set<string>();
+    for (const slot of resolvedSlots) {
+      if (slot.length === 0) {
+        continue;
       }
-      const encoded = encodeURIComponent(slot);
-      if (encoded !== slot && clean.includes(encoded)) {
-        clean = clean.split(encoded).join("[CREDENTIAL]");
+      variants.add(slot);
+      const encodedUpper = encodeURIComponent(slot);
+      if (encodedUpper !== slot) {
+        variants.add(encodedUpper);
+        const encodedLower = encodedUpper.replaceAll(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+        variants.add(encodedLower);
+      }
+      if (slot.length >= 4) {
+        variants.add(encodeBase64Utf8Ocsf(slot));
+      }
+    }
+    const sorted = [...variants].toSorted((a, b) => b.length - a.length);
+    for (const needle of sorted) {
+      if (clean.includes(needle)) {
+        clean = clean.split(needle).join("[CREDENTIAL]");
       }
     }
   }

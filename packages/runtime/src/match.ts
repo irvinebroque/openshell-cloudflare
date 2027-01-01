@@ -197,6 +197,61 @@ function matchCharGlob(pattern: string, value: string, caseSensitive: boolean): 
 }
 
 /**
+ * Iterative 2-row DP matcher for a single DNS host label supporting ONLY `*`
+ * wildcards (case-insensitive; `?` and `[...]` are literal characters, not globs).
+ */
+function matchHostLabel(pattern: string, value: string): boolean {
+  if (!pattern.includes("*")) {
+    return pattern === value;
+  }
+  // Collapse consecutive `*` so adversarial `***` stays O(1)
+  const parts: string[] = [];
+  let i = 0;
+  while (i < pattern.length) {
+    if (pattern[i] === "*") {
+      if (parts.length === 0 || parts[parts.length - 1] !== "*") {
+        parts.push("*");
+      }
+      i += 1;
+    } else {
+      parts.push(pattern[i]!);
+      i += 1;
+    }
+  }
+
+  const vLen = value.length;
+  let prev = new Uint8Array(vLen + 1);
+  let curr = new Uint8Array(vLen + 1);
+  prev[0] = 1;
+
+  for (const tok of parts) {
+    curr.fill(0);
+    if (tok === "*") {
+      let seen = false;
+      for (let vi = 0; vi <= vLen; vi += 1) {
+        if (prev[vi] === 1) {
+          seen = true;
+        }
+        if (seen) {
+          curr[vi] = 1;
+        }
+      }
+    } else {
+      for (let vi = 0; vi < vLen; vi += 1) {
+        if (prev[vi] === 1 && value[vi] === tok) {
+          curr[vi + 1] = 1;
+        }
+      }
+    }
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+
+  return prev[vLen] === 1;
+}
+
+/**
  * Match a hostname against an OpenShell host pattern:
  * - Case-insensitive, `.`-delimited, trailing dots stripped
  * - `*` supported within the first label (`*.example.com`, `*-api.example.com`)
@@ -258,7 +313,7 @@ export function matchHostPattern(pattern: string, hostname: string): boolean {
       if (pSeg.includes("**")) {
         return false;
       }
-      if (!matchCharGlob(pSeg, hSeg, false)) {
+      if (!matchHostLabel(pSeg, hSeg)) {
         return false;
       }
     } else {
@@ -526,9 +581,86 @@ function isEncodedHexPair(str: string, pctIndex: number, hi: number, lo: number)
   return n1 === hi && n2 === lo;
 }
 
-function decodePathSegment(segment: string, preserveEncodedSlash: boolean): string | null {
+const pathTextEncoder = new TextEncoder();
+
+/**
+ * Re-encode a decoded path segment for RFC 3986 / WHATWG URL wire safety:
+ * always encodes `%` -> `%25`, `/`, `\`, `?`, `#`, whitespace, control chars,
+ * and non-ASCII UTF-8 bytes so assigning to `URL.pathname` can never trigger
+ * secondary dot-segment (`%2e%2e` -> `..`) or `%2F` interpretation.
+ */
+export function encodeCanonicalPathSegment(decoded: string): string {
+  const bytes = pathTextEncoder.encode(decoded);
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 1) {
+    const b = bytes[i]!;
+    const isSafePchar =
+      (b >= 0x41 && b <= 0x5a) || // A-Z
+      (b >= 0x61 && b <= 0x7a) || // a-z
+      (b >= 0x30 && b <= 0x39) || // 0-9
+      b === 0x2d || // -
+      b === 0x2e || // .
+      b === 0x5f || // _
+      b === 0x7e || // ~
+      b === 0x21 || // !
+      b === 0x24 || // $
+      b === 0x26 || // &
+      b === 0x27 || // '
+      b === 0x28 || // (
+      b === 0x29 || // )
+      b === 0x2a || // *
+      b === 0x2b || // +
+      b === 0x2c || // ,
+      b === 0x3b || // ;
+      b === 0x3d || // =
+      b === 0x3a || // :
+      b === 0x40; // @
+    if (isSafePchar) {
+      out += String.fromCharCode(b);
+    } else {
+      out += `%${b.toString(16).toUpperCase().padStart(2, "0")}`;
+    }
+  }
+  return out;
+}
+
+function isReservedPcharByte(b: number): boolean {
+  return (
+    b === 0x21 || // !
+    b === 0x24 || // $
+    b === 0x26 || // &
+    b === 0x27 || // '
+    b === 0x28 || // (
+    b === 0x29 || // )
+    b === 0x2a || // *
+    b === 0x2b || // +
+    b === 0x2c || // ,
+    b === 0x3b || // ;
+    b === 0x3d || // =
+    b === 0x3a || // :
+    b === 0x40 // @
+  );
+}
+
+function decodeHexDigit(code: number): number {
+  if (code >= 0x30 && code <= 0x39) {
+    return code - 0x30;
+  }
+  if (code >= 0x41 && code <= 0x46) {
+    return code - 0x41 + 10;
+  }
+  if (code >= 0x61 && code <= 0x66) {
+    return code - 0x61 + 10;
+  }
+  return -1;
+}
+
+function decodeAndEncodePathSegment(
+  segment: string,
+  preserveEncodedSlash: boolean,
+): { decoded: string; encoded: string } | null {
   if (!segment.includes("%")) {
-    return segment;
+    return { decoded: segment, encoded: encodeCanonicalPathSegment(segment) };
   }
 
   // Validate every %XX sequence in a single linear pass
@@ -545,44 +677,92 @@ function decodePathSegment(segment: string, preserveEncodedSlash: boolean): stri
     }
   }
 
-  if (!preserveEncodedSlash) {
-    try {
-      return decodeURIComponent(segment);
-    } catch {
-      return null;
-    }
-  }
-
-  // Preserve `%2F`/`%2f` literals while decoding surrounding chunks linearly
-  const parts: string[] = [];
+  // Walk linearly, preserving `%2F`/`%2f` (when allowed) verbatim in both
+  // decoded and encoded output, and preserving RFC 3986 percent-encoded
+  // reserved pchar bytes (such as `%3A` in AWS Bedrock model IDs) in `encoded`
+  // while decoding them in `decoded` for policy matching. Every other byte
+  // (including `%25` -> `%` -> `%25` and unreserved `%2e` -> `.`) goes through
+  // `decodeURIComponent` + `encodeCanonicalPathSegment`.
+  const decodedParts: string[] = [];
+  const encodedParts: string[] = [];
   let cursor = 0;
   let i = 0;
   while (i < segment.length) {
-    if (segment.charCodeAt(i) === 0x25 && isEncodedHexPair(segment, i, 0x32, 0x66)) {
-      if (i > cursor) {
-        try {
-          parts.push(decodeURIComponent(segment.slice(cursor, i)));
-        } catch {
-          return null;
+    if (segment.charCodeAt(i) === 0x25 && i + 2 < segment.length) {
+      const byte =
+        (decodeHexDigit(segment.charCodeAt(i + 1)) << 4) |
+        decodeHexDigit(segment.charCodeAt(i + 2));
+      const isPreservedSlash = preserveEncodedSlash && byte === 0x2f;
+      const isReservedPchar = isReservedPcharByte(byte);
+      if (isPreservedSlash || isReservedPchar) {
+        if (i > cursor) {
+          try {
+            const chunk = decodeURIComponent(segment.slice(cursor, i));
+            decodedParts.push(chunk);
+            encodedParts.push(encodeCanonicalPathSegment(chunk));
+          } catch {
+            return null;
+          }
         }
+        const lit = segment.slice(i, i + 3);
+        decodedParts.push(isPreservedSlash ? lit : String.fromCharCode(byte));
+        encodedParts.push(lit);
+        i += 3;
+        cursor = i;
+        continue;
       }
-      parts.push(segment.slice(i, i + 3));
       i += 3;
-      cursor = i;
-    } else {
-      i += 1;
+      continue;
     }
+    i += 1;
   }
 
   if (cursor < segment.length) {
     try {
-      parts.push(decodeURIComponent(segment.slice(cursor)));
+      const chunk = decodeURIComponent(segment.slice(cursor));
+      decodedParts.push(chunk);
+      encodedParts.push(encodeCanonicalPathSegment(chunk));
     } catch {
       return null;
     }
   }
 
-  return parts.join("");
+  return { decoded: decodedParts.join(""), encoded: encodedParts.join("") };
+}
+
+/**
+ * Collapse dot segments (`.`, `..`, `%2e`, `%2e%2e`) and duplicate slashes
+ * without rejecting `%2F`, used solely to match an endpoint `pathSelector`
+ * accurately when strict path normalization rejects a segment.
+ */
+export function normalizeDotSegmentsOnly(rawPathname: string): string {
+  const input = rawPathname.length === 0 ? "/" : rawPathname;
+  const trailingSlash = input.length > 1 && input.endsWith("/");
+  const rawSegments = input.split("/");
+  const stack: string[] = [];
+
+  for (let i = 1; i < rawSegments.length; i += 1) {
+    const seg = rawSegments[i]!;
+    if (seg.length === 0) {
+      continue;
+    }
+    const lower = seg.toLowerCase();
+    if (lower === "." || lower === "%2e") {
+      continue;
+    }
+    if (lower === ".." || lower === ".%2e" || lower === "%2e." || lower === "%2e%2e") {
+      if (stack.length > 0) {
+        stack.pop();
+      }
+      continue;
+    }
+    stack.push(seg);
+  }
+
+  if (stack.length === 0) {
+    return "/";
+  }
+  return `/${stack.join("/")}${trailingSlash ? "/" : ""}`;
 }
 
 /**
@@ -592,11 +772,13 @@ function decodePathSegment(segment: string, preserveEncodedSlash: boolean): stri
  * - Decodes percent-encoded segments (including `%2e`/`%2E`) before collapsing
  *   `.` and `..` traversal segments
  * - Collapses duplicate slashes (`//` -> `/`)
+ * - Emits both `path` (canonical decoded form for policy rules) and `encodedPath`
+ *   (wire-safe percent-encoded form immune to secondary WHATWG `URL` decoding)
  */
 export function normalizeRequestPath(
   rawPathname: string,
   allowEncodedSlash: boolean,
-): { ok: true; path: string } | { ok: false; reason: string } {
+): { ok: true; path: string; encodedPath: string } | { ok: false; reason: string } {
   const input = rawPathname.length === 0 ? "/" : rawPathname;
 
   if (!input.startsWith("/")) {
@@ -630,7 +812,8 @@ export function normalizeRequestPath(
 
   const trailingSlash = input.length > 1 && input.endsWith("/");
   const rawSegments = input.split("/");
-  const stack: string[] = [];
+  const decodedStack: string[] = [];
+  const encodedStack: string[] = [];
 
   for (let i = 1; i < rawSegments.length; i += 1) {
     const rawSeg = rawSegments[i]!;
@@ -638,41 +821,45 @@ export function normalizeRequestPath(
       continue;
     }
 
-    const decoded = decodePathSegment(rawSeg, allowEncodedSlash);
-    if (decoded === null) {
+    const seg = decodeAndEncodePathSegment(rawSeg, allowEncodedSlash);
+    if (seg === null) {
       return {
         ok: false,
         reason: "request-target contains malformed percent-encoding",
       };
     }
 
-    if (hasForbiddenPathChars(decoded)) {
+    if (hasForbiddenPathChars(seg.decoded)) {
       return {
         ok: false,
         reason: "decoded request-target contains forbidden characters",
       };
     }
 
-    if (decoded === ".") {
+    if (seg.decoded === ".") {
       continue;
     }
-    if (decoded === "..") {
-      if (stack.length > 0) {
-        stack.pop();
+    if (seg.decoded === "..") {
+      if (decodedStack.length > 0) {
+        decodedStack.pop();
+        encodedStack.pop();
       }
       continue;
     }
 
-    stack.push(decoded);
+    decodedStack.push(seg.decoded);
+    encodedStack.push(seg.encoded);
   }
 
-  if (stack.length === 0) {
-    return { ok: true, path: "/" };
+  if (decodedStack.length === 0) {
+    return { ok: true, path: "/", encodedPath: "/" };
   }
 
+  const suffix = trailingSlash ? "/" : "";
   return {
     ok: true,
-    path: `/${stack.join("/")}${trailingSlash ? "/" : ""}`,
+    path: `/${decodedStack.join("/")}${suffix}`,
+    encodedPath: `/${encodedStack.join("/")}${suffix}`,
   };
 }
 

@@ -51,14 +51,16 @@ pub fn is_builtin_middleware(middleware_name: &str) -> bool {
         "openshell/regex" | "content-guard" | "openshell/content-guard"
     ) || lower.starts_with("openshell/regex")
         || lower.starts_with("openshell/content-guard")
+        || lower.starts_with("content-guard")
 }
 
 /// Returns `true` if the endpoint can be intercepted and enforced over
 /// Cloudflare Containers' GA HTTP/HTTPS outbound `WorkerEntrypoint`.
 ///
 /// Endpoints returning `false` (`tcp`, `tls: skip`, `websocket`, `sql`,
-/// IP-literal hosts, hostless endpoints, or private RFC1918/ULA `allowed_ips`)
-/// are reported as `unsupported` and excluded from `PolicyIR.endpoints`.
+/// IP-literal hosts, hostless endpoints, or endpoints with `allowed_ips`
+/// restrictions that Workers `fetch()` cannot verify) are reported as
+/// `unsupported` and excluded from `PolicyIR.endpoints`.
 #[must_use]
 pub fn is_http_interceptable_endpoint(ep: &NetworkEndpoint) -> bool {
     let proto = ep.protocol.trim();
@@ -72,7 +74,7 @@ pub fn is_http_interceptable_endpoint(ep: &NetworkEndpoint) -> bool {
     if host.is_empty() || is_ip_literal(host) {
         return false;
     }
-    if ep.allowed_ips.iter().any(|ip| is_private_ip_or_cidr(ip)) {
+    if !ep.allowed_ips.is_empty() {
         return false;
     }
     true
@@ -341,7 +343,21 @@ pub fn analyze_compatibility(
         let rule_path = format!("network_policies.{policy_key}");
 
         // Binary identity binding check
-        if !rule.binaries.is_empty() {
+        if rule.binaries.is_empty() {
+            if !rule.endpoints.is_empty() {
+                findings.push(CompatibilityFindingIr {
+                    id: format!("binaries-empty-deny-{policy_key}"),
+                    tier: CompatibilityTier::Native,
+                    feature: "Empty Binary List (`binaries: []` Fail-Closed)".to_owned(),
+                    policy_path: format!("{rule_path}.binaries"),
+                    summary: format!(
+                        "Policy '{policy_key}' declares no binaries (`binaries: []`). Matching upstream OpenShell semantics, an empty binaries list authorizes no processes and fails closed."
+                    ),
+                    cloudflare_mechanism: "Runtime denies requests matching endpoints with empty `binaries`".to_owned(),
+                    remediation: Some("Add `binaries: [{ path: '/**' }]` if all processes inside the sandbox VM should be allowed to reach this policy's endpoints.".to_owned()),
+                });
+            }
+        } else {
             let has_match_all = rule.binaries.iter().any(|b| b.path == "/**");
             if has_match_all {
                 findings.push(CompatibilityFindingIr {
@@ -502,6 +518,22 @@ pub fn analyze_compatibility(
                     summary: "Hostless endpoints relying solely on `allowed_ips` cannot be matched via TLS SNI or fetched by direct IP in Cloudflare Workers.".to_owned(),
                     cloudflare_mechanism: "Unavailable on Workers `fetch()` without a hostname".to_owned(),
                     remediation: Some("Specify an explicit DNS `host` on the endpoint.".to_owned()),
+                });
+                continue;
+            }
+
+            if !ep.allowed_ips.is_empty() {
+                findings.push(CompatibilityFindingIr {
+                    id: format!("dns-allowed-ips-unsupported-{policy_key}-{idx}"),
+                    tier: CompatibilityTier::Unsupported,
+                    feature: "DNS Endpoint `allowed_ips` Enforcement".to_owned(),
+                    policy_path: format!("{ep_path}.allowed_ips"),
+                    summary: format!(
+                        "Endpoint '{host}' constrains resolved destination IPs via `allowed_ips` ({}), which Cloudflare Workers `fetch()` cannot inspect or enforce after DNS resolution.",
+                        ep.allowed_ips.join(", ")
+                    ),
+                    cloudflare_mechanism: "Unavailable (Workers `fetch()` does not expose resolved destination IP addresses)".to_owned(),
+                    remediation: Some("Remove `allowed_ips` if DNS hostname allowlisting suffices, or route via a Cloudflare Workers VPC / Tunnel binding.".to_owned()),
                 });
                 continue;
             }

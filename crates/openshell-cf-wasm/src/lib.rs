@@ -19,7 +19,7 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 #![allow(clippy::missing_errors_doc, clippy::missing_panics_doc)]
 
-use openshell_cf_ir::ir::TranslationMode;
+use openshell_cf_ir::ir::{ContainerInstanceIr, TranslationMode};
 use openshell_cf_ir::validate::{
     PolicyViolation, parse_policy_yaml, validate_hot_reload_diff, validate_policy,
 };
@@ -47,6 +47,7 @@ pub struct WasmCompileOptions {
     pub dockerfile: Option<String>,
     pub cpu: Option<f64>,
     pub memory_mib: Option<u32>,
+    pub instance: Option<ContainerInstanceIr>,
     pub inactivity_timeout_ms: Option<u32>,
     pub use_federated_credentials: Option<bool>,
     pub compatibility_date: Option<String>,
@@ -72,6 +73,7 @@ impl From<WasmCompileOptions> for CompileOptions {
         opts.dockerfile = o.dockerfile;
         opts.cpu = o.cpu;
         opts.memory_mib = o.memory_mib;
+        opts.instance = o.instance;
         opts.inactivity_timeout_ms = o.inactivity_timeout_ms;
         if let Some(v) = o.use_federated_credentials {
             opts.use_federated_credentials = v;

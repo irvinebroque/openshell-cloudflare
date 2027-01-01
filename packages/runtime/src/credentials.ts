@@ -10,7 +10,7 @@
  */
 
 import type { BoundCredentialIr, CredentialSigningIr, EndpointIr } from "./ir.js";
-import { normalizeHostname } from "./match.js";
+import { encodeCanonicalPathSegment, normalizeHostname } from "./match.js";
 
 export const PLACEHOLDER_PREFIX = "openshell:resolve:env:";
 export const PROVIDER_ALIAS_MARKER = "OPENSHELL-RESOLVE-ENV-";
@@ -258,25 +258,68 @@ function isAliasPrefixCode(code: number): boolean {
   );
 }
 
-const ENCODED_MARKER_NEEDLES = [
-  "openshell%3aresolve%3aenv%3a",
-  "openshell%2dresolve%2denv%2d",
-  "openshell%2dresolve-env%2d",
-  "openshell%2dresolve%2denv-",
-  "openshell%2dresolve-env-",
-  "openshell-resolve%2denv%2d",
-  "openshell-resolve%2denv-",
-  "openshell-resolve-env%2d",
-] as const;
+function isAsciiHexByte(code: number): number {
+  if (code >= 0x30 && code <= 0x39) {
+    return code - 0x30;
+  }
+  if (code >= 0x41 && code <= 0x46) {
+    return code - 0x41 + 10;
+  }
+  if (code >= 0x61 && code <= 0x66) {
+    return code - 0x61 + 10;
+  }
+  return -1;
+}
 
-function hasPercentEncodedMarker(text: string): boolean {
+/**
+ * Strictly linear O(N) detector for ANY percent-encoded OpenShell credential
+ * marker (full, partial, or letter-encoded `%XX` variants of
+ * `openshell:resolve:env:` or `OPENSHELL-RESOLVE-ENV-`), with zero false
+ * positives when unrelated `%20` escapes coexist with raw placeholders.
+ */
+export function hasPercentEncodedMarker(text: string): boolean {
   if (!text.includes("%")) {
     return false;
   }
-  const lower = text.toLowerCase();
-  for (const needle of ENCODED_MARKER_NEEDLES) {
-    if (lower.includes(needle)) {
-      return true;
+
+  let decodedLower = "";
+  const pctInside: number[] = [];
+  let pctCount = 0;
+
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text.charCodeAt(i);
+    if (c === 0x25 && i + 2 < text.length) {
+      const hi = isAsciiHexByte(text.charCodeAt(i + 1));
+      const lo = isAsciiHexByte(text.charCodeAt(i + 2));
+      if (hi !== -1 && lo !== -1) {
+        const byte = (hi << 4) | lo;
+        const lowerByte = byte >= 0x41 && byte <= 0x5a ? byte + 32 : byte;
+        decodedLower += String.fromCharCode(lowerByte);
+        pctCount += 1;
+        pctInside.push(pctCount);
+        i += 2;
+        continue;
+      }
+    }
+    const lowerC = c >= 0x41 && c <= 0x5a ? c + 32 : c;
+    decodedLower += String.fromCharCode(lowerC);
+    pctInside.push(pctCount);
+  }
+
+  if (pctCount === 0) {
+    return false;
+  }
+
+  const needles = ["openshell:resolve:env:", "openshell-resolve-env-"] as const;
+  for (const needle of needles) {
+    let pos = decodedLower.indexOf(needle);
+    while (pos !== -1) {
+      const startCount = pos > 0 ? pctInside[pos - 1]! : 0;
+      const endCount = pctInside[pos + needle.length - 1]!;
+      if (endCount > startCount) {
+        return true;
+      }
+      pos = decodedLower.indexOf(needle, pos + 1);
     }
   }
   return false;
@@ -306,6 +349,10 @@ interface FoundMarker {
   tooLong?: boolean;
 }
 
+function isIssuedRightBoundary(code: number): boolean {
+  return code === -1 || isTokenStopCode(code) || code === 0x3a; // `:` separates Basic user:pass
+}
+
 function findMarkersInString(
   text: string,
   issuedMap: Map<string, BoundCredentialIr>,
@@ -315,14 +362,18 @@ function findMarkersInString(
     return [];
   }
 
-  // 1. Collect all exact issued placeholder matches (handles arbitrary alias prefixes).
+  // 1. Collect all exact issued placeholder matches with strict token boundaries.
   const rawIssued: FoundMarker[] = [];
   for (const [token, cred] of issuedMap.entries()) {
+    const isAlias = !token.startsWith(PLACEHOLDER_PREFIX);
     let idx = text.indexOf(token);
     while (idx !== -1) {
       const end = idx + token.length;
       const nextCode = end < text.length ? text.charCodeAt(end) : -1;
-      if (nextCode === -1 || !isEnvKeyChar(nextCode)) {
+      const prevCode = idx > 0 ? text.charCodeAt(idx - 1) : -1;
+      const leftOk = !isAlias || prevCode === -1 || !isAliasPrefixCode(prevCode);
+      const rightOk = isIssuedRightBoundary(nextCode);
+      if (leftOk && rightOk) {
         rawIssued.push({
           raw: token,
           start: idx,
@@ -715,7 +766,11 @@ export interface ResolveCredentialsInput {
   bodyText?: string;
   bodyBytesLength?: number;
   endpoint: EndpointIr;
+  /** All equally specific matched endpoints (defaults to `[endpoint]`). */
+  authorizedEndpoints?: readonly EndpointIr[];
   credentials: readonly BoundCredentialIr[];
+  /** Credentials handled by a Cloudflare Federated OIDC binding (validated before stripping). */
+  federatedCredentials?: readonly BoundCredentialIr[];
   resolveSecret: SecretResolver;
 }
 
@@ -728,6 +783,7 @@ export type ResolveCredentialsResult =
       bodyModified: boolean;
       resolvedCredentials: BoundCredentialIr[];
       resolvedPathSlots: string[];
+      resolvedSecretValues: string[];
     }
   | {
       ok: false;
@@ -742,6 +798,65 @@ export type ResolveCredentialsResult =
       credentialProvider?: string;
     };
 
+function encodeReplacedPathForWire(replacedPath: string, preserveEncodedSlash: boolean): string {
+  const trailingSlash = replacedPath.length > 1 && replacedPath.endsWith("/");
+  const segments = replacedPath.split("/");
+  const encodedSegs: string[] = [];
+
+  for (let i = 1; i < segments.length; i += 1) {
+    const seg = segments[i]!;
+    if (seg.length === 0) {
+      continue;
+    }
+    if (!preserveEncodedSlash || !seg.includes("%")) {
+      encodedSegs.push(encodeCanonicalPathSegment(seg));
+      continue;
+    }
+    let out = "";
+    let cursor = 0;
+    let idx = 0;
+    while (idx < seg.length) {
+      if (
+        seg.charCodeAt(idx) === 0x25 &&
+        idx + 2 < seg.length &&
+        seg.charCodeAt(idx + 1) === 0x32 &&
+        (seg.charCodeAt(idx + 2) === 0x46 || seg.charCodeAt(idx + 2) === 0x66)
+      ) {
+        if (idx > cursor) {
+          out += encodeCanonicalPathSegment(seg.slice(cursor, idx));
+        }
+        out += seg.slice(idx, idx + 3);
+        idx += 3;
+        cursor = idx;
+      } else {
+        idx += 1;
+      }
+    }
+    if (cursor < seg.length) {
+      out += encodeCanonicalPathSegment(seg.slice(cursor));
+    }
+    encodedSegs.push(out);
+  }
+
+  if (encodedSegs.length === 0) {
+    return "/";
+  }
+  return `/${encodedSegs.join("/")}${trailingSlash ? "/" : ""}`;
+}
+
+type CredFailure = Extract<ResolveCredentialsResult, { ok: false }>;
+
+function encodedMarkerFailure(surfaceLabel: string): CredFailure {
+  return {
+    ok: false,
+    status: 403,
+    errorCode: "traffic_uninspectable",
+    message: "Percent-encoded credential placeholder marker is not allowed",
+    findingUid: "openshell.credentials.traffic_uninspectable",
+    surface: surfaceLabel,
+  };
+}
+
 /**
  * Scan and resolve OpenShell credential placeholders across HTTP headers
  * (including Base64-decoded `Authorization: Basic ...`), URL query parameters,
@@ -752,17 +867,22 @@ export async function resolveRequestCredentials(
   input: ResolveCredentialsInput,
 ): Promise<ResolveCredentialsResult> {
   const issuedMap = buildIssuedPlaceholderMap(input.credentials);
+  const federatedSet = new Set<BoundCredentialIr>(input.federatedCredentials ?? []);
+  const candidateEndpoints =
+    input.authorizedEndpoints && input.authorizedEndpoints.length > 0
+      ? input.authorizedEndpoints
+      : [input.endpoint];
   const outUrl = new URL(input.url.toString());
   const outHeaders = new Headers(input.headers);
   let outBodyText = input.bodyText;
   let bodyModified = false;
 
   const isPlaintextHttp = outUrl.protocol === "http:";
+  const allowPlaintext = candidateEndpoints.some((ep) => ep.allowPlaintextCredentials);
+  const allowBodyRewrite = candidateEndpoints.some((ep) => ep.requestBodyCredentialRewrite);
   const resolvedCredentials: BoundCredentialIr[] = [];
   const resolvedPathSlots: string[] = [];
   const neededSecrets = new Map<string, { cred: BoundCredentialIr; surfaceLabel: string }>();
-
-  type CredFailure = Extract<ResolveCredentialsResult, { ok: false }>;
 
   function validateMarkerSync(
     marker: FoundMarker,
@@ -781,8 +901,10 @@ export async function resolveRequestCredentials(
     }
 
     const cred = marker.credential;
-
-    if (!isCredentialAuthorizedForEndpoint(cred, input.endpoint)) {
+    const matchedAuthEndpoints = candidateEndpoints.filter((ep) =>
+      isCredentialAuthorizedForEndpoint(cred, ep),
+    );
+    if (matchedAuthEndpoints.length === 0) {
       return {
         ok: false,
         status: 403,
@@ -794,7 +916,8 @@ export async function resolveRequestCredentials(
       };
     }
 
-    if (!isPlacementAuthorized(cred, surface, input.endpoint)) {
+    const placementOk = matchedAuthEndpoints.some((ep) => isPlacementAuthorized(cred, surface, ep));
+    if (!placementOk) {
       return {
         ok: false,
         status: 403,
@@ -806,7 +929,7 @@ export async function resolveRequestCredentials(
       };
     }
 
-    if (isPlaintextHttp && !input.endpoint.allowPlaintextCredentials) {
+    if (isPlaintextHttp && !allowPlaintext) {
       return {
         ok: false,
         status: 403,
@@ -818,7 +941,7 @@ export async function resolveRequestCredentials(
       };
     }
 
-    if (!neededSecrets.has(cred.cloudflareSecretName)) {
+    if (!federatedSet.has(cred) && !neededSecrets.has(cred.cloudflareSecretName)) {
       neededSecrets.set(cred.cloudflareSecretName, { cred, surfaceLabel });
     }
     if (!resolvedCredentials.includes(cred)) {
@@ -865,6 +988,7 @@ export async function resolveRequestCredentials(
     isBasic: boolean;
     sourceText: string;
     markers: FoundMarker[];
+    stripForFederated: boolean;
   }
   const headerPlans: HeaderPlan[] = [];
   const headerEntries: Array<[string, string]> = [];
@@ -873,25 +997,37 @@ export async function resolveRequestCredentials(
   });
 
   for (const [headerName, headerValue] of headerEntries) {
+    const surfaceLabel = `header:${headerName.toLowerCase()}`;
+    if (hasPercentEncodedMarker(headerValue)) {
+      return encodedMarkerFailure(surfaceLabel);
+    }
+
     const basicB64 = extractBasicAuthBase64(headerValue);
     if (basicB64 !== null) {
       const decodedBasic = decodeBase64Utf8(basicB64);
       if (decodedBasic !== null) {
+        if (hasPercentEncodedMarker(decodedBasic)) {
+          return encodedMarkerFailure(surfaceLabel);
+        }
         const basicMarkers = findMarkersInString(decodedBasic, issuedMap);
         if (basicMarkers.length > 0) {
           const err = validateMarkers(
             basicMarkers,
             () => ({ kind: "header", headerName, headerValue, isBasicAuth: true }),
-            `header:${headerName.toLowerCase()}`,
+            surfaceLabel,
           );
           if (err) {
             return err;
           }
+          const stripForFederated = basicMarkers.some(
+            (m) => m.credential !== undefined && federatedSet.has(m.credential),
+          );
           headerPlans.push({
             name: headerName,
             isBasic: true,
             sourceText: decodedBasic,
             markers: basicMarkers,
+            stripForFederated,
           });
           continue;
         }
@@ -903,16 +1039,20 @@ export async function resolveRequestCredentials(
       const err = validateMarkers(
         headerMarkers,
         () => ({ kind: "header", headerName, headerValue, isBasicAuth: false }),
-        `header:${headerName.toLowerCase()}`,
+        surfaceLabel,
       );
       if (err) {
         return err;
       }
+      const stripForFederated = headerMarkers.some(
+        (m) => m.credential !== undefined && federatedSet.has(m.credential),
+      );
       headerPlans.push({
         name: headerName,
         isBasic: false,
         sourceText: headerValue,
         markers: headerMarkers,
+        stripForFederated,
       });
     }
   }
@@ -928,6 +1068,9 @@ export async function resolveRequestCredentials(
     queryPlans.push({ key, value, markers: [] });
   });
   for (const entry of queryPlans) {
+    if (hasPercentEncodedMarker(entry.value)) {
+      return encodedMarkerFailure(`query:${entry.key}`);
+    }
     const qMarkers = findMarkersInString(entry.value, issuedMap);
     if (qMarkers.length > 0) {
       const err = validateMarkers(
@@ -943,19 +1086,17 @@ export async function resolveRequestCredentials(
     }
   }
 
-  let decodedPathname = outUrl.pathname;
-  try {
-    decodedPathname = decodeURIComponent(outUrl.pathname);
-  } catch {
-    decodedPathname = outUrl.pathname;
+  if (hasPercentEncodedMarker(outUrl.pathname) || hasPercentEncodedMarker(input.normalizedPath)) {
+    return encodedMarkerFailure("http-request-path");
   }
-  const pathMarkers = findMarkersInString(decodedPathname, issuedMap);
+
+  const pathMarkers = findMarkersInString(input.normalizedPath, issuedMap);
   if (pathMarkers.length > 0) {
     const err = validateMarkers(
       pathMarkers,
       (marker) => ({
         kind: "path",
-        fullPath: decodedPathname,
+        fullPath: input.normalizedPath,
         placeholder: marker.raw,
       }),
       "http-request-path",
@@ -967,7 +1108,7 @@ export async function resolveRequestCredentials(
 
   let bodyMarkers: FoundMarker[] = [];
   if (outBodyText !== undefined && outBodyText.length > 0) {
-    if (input.endpoint.requestBodyCredentialRewrite) {
+    if (allowBodyRewrite) {
       const byteLen = input.bodyBytesLength ?? textEncoder.encode(outBodyText).byteLength;
       if (byteLen > MAX_REWRITE_BODY_BYTES) {
         const guard = scanBodyPlaceholders(outBodyText, input.credentials);
@@ -994,6 +1135,9 @@ export async function resolveRequestCredentials(
           };
         }
       } else {
+        if (hasPercentEncodedMarker(outBodyText)) {
+          return encodedMarkerFailure("http-request-body");
+        }
         bodyMarkers = findMarkersInString(outBodyText, issuedMap);
         if (bodyMarkers.length > 0) {
           const err = validateMarkers(bodyMarkers, () => ({ kind: "body" }), "http-request-body");
@@ -1051,6 +1195,10 @@ export async function resolveRequestCredentials(
 
   // Phase 3: Apply synchronous replacements across headers, query, path, and body.
   for (const plan of headerPlans) {
+    if (plan.stripForFederated) {
+      outHeaders.delete(plan.name);
+      continue;
+    }
     const replaced = applyMarkerReplacements(plan.sourceText, plan.markers, secretMap);
     outHeaders.set(plan.name, plan.isBasic ? `Basic ${encodeBase64Utf8(replaced)}` : replaced);
   }
@@ -1068,9 +1216,15 @@ export async function resolveRequestCredentials(
   }
 
   if (pathMarkers.length > 0) {
-    outUrl.pathname = applyMarkerReplacements(decodedPathname, pathMarkers, secretMap, (secret) => {
-      resolvedPathSlots.push(secret);
-    });
+    const replacedPath = applyMarkerReplacements(
+      input.normalizedPath,
+      pathMarkers,
+      secretMap,
+      (secret) => {
+        resolvedPathSlots.push(secret);
+      },
+    );
+    outUrl.pathname = encodeReplacedPathForWire(replacedPath, input.endpoint.allowEncodedSlash);
   }
 
   if (bodyMarkers.length > 0 && outBodyText !== undefined) {
@@ -1086,6 +1240,7 @@ export async function resolveRequestCredentials(
     bodyModified,
     resolvedCredentials,
     resolvedPathSlots,
+    resolvedSecretValues: [...secretMap.values()],
   };
 }
 

@@ -36,9 +36,9 @@ With `durable_object` scheduling, each Cloudflare Container runs in a **dedicate
   │ - First-match intercepts (<=128 entries) │    │ - SNI vs Host authority guard (2004)     │
   │ - enableInternet: false + synthetic DNS  │    │ - SSRF & control-plane port gates        │
   │ - exec() TRUST_ENV + placeholder inject  │    │ - Pre-policy path norm (CVE-2026-65092)  │
-  │ - DO-wake inactivity timeout restore     │    │ - L7: REST, GraphQL, MCP, JSON-RPC, SQL  │
+  │ - DO-wake inactivity timeout restore     │    │ - L7: REST, GraphQL, MCP, JSON-RPC       │
   │ - Live hot-reload (JSON IR or Wasm YAML) │    │ - Built-in regex/content-guard stage     │
-  │ - /_openshell/* control plane & logs     │    │ - Linear-time credential broker + SigV4  │
+  │ - /_openshell/* control plane (Bearer)   │    │ - Linear-time credential broker + SigV4  │
   └─────────────────────┬────────────────────┘    │ - Federated OIDC + redirect: "manual"    │
                         │ ctx.container           │ - Official OCSF v1.8.0 audit telemetry   │
                         ▼                         └────────────────────▲─────────────────────┘
@@ -53,9 +53,9 @@ With `durable_object` scheduling, each Cloudflare Container runs in a **dedicate
 ### Design Principles
 
 1. **Strict One-Way DAG:** `YAML` → `openshell-cf-ir` (upstream Rust) → `PolicyIR` (`spec/policy-ir.schema.json`) → `@openshell/cloudflare-runtime` (pure Web-Standard TS) → thin Durable Object adapter.
-2. **Make Illegal States Unrepresentable:** Endpoints excluded in strict mode (`protocol: tcp`, `tls: skip`, `websocket`) cannot be represented in `PolicyIR.endpoints`, and `assertValidPolicyIR()` guards every runtime boundary.
-3. **Never Fake Security:** Strict mode (the default) fails closed on features Cloudflare Containers cannot enforce natively (`protocol: tcp`, `tls: skip`, `landlock: hard_requirement`, or un-opted-in `binaries:` rules). The compatibility report explains how the adapter handles each rule.
-4. **Zero-Dependency, Linear-Time (`O(N)`) Edge Runtime:** `@openshell/cloudflare-runtime` ships at **37.75 kB gzipped** with zero npm dependencies, zero `node:*` imports, iterative 2-row DP glob matching, and linear `indexOf` credential scanning to prevent ReDoS on adversarial payloads.
+2. **Make Illegal States Unrepresentable:** Endpoints excluded in strict mode (`protocol: tcp`, `tls: skip`, `websocket`, `sql`, IP literals, and DNS `allowed_ips`) cannot be represented in `PolicyIR.endpoints`, and `assertValidPolicyIR()` guards every runtime boundary.
+3. **Never Fake Security:** Strict mode (the default) fails closed on features Cloudflare Containers cannot enforce natively (`protocol: tcp`, `tls: skip`, `websocket`, `sql`, `allowed_ips` on DNS endpoints, `landlock: hard_requirement`, or un-opted-in `binaries:` rules). Generated `/_openshell/*` control routes fail closed unless authenticated via `OPENSHELL_CONTROL_TOKEN`.
+4. **Zero-Dependency, Bounded Edge Runtime:** `@openshell/cloudflare-runtime` ships with zero npm dependencies and zero `node:*` imports, using polynomial 2-row DP glob matching, linear `indexOf` credential scanning, bounded stream readers, and a static complexity/length ReDoS guard on `openshell/regex` middleware.
 
 ---
 
@@ -103,8 +103,8 @@ Every emitted `.ts` file is parsed and round-trip verified in-process by VoidZer
 | File | Purpose |
 |---|---|
 | `policy.ir.json` | Canonical `PolicyIR` v1 (conforms to [`spec/policy-ir.schema.json`](./spec/policy-ir.schema.json)) |
-| `src/index.ts` | Minimal ~35-line `DurableObject` + `WorkerEntrypoint` delegating to `@openshell/cloudflare-runtime` |
-| `wrangler.jsonc` | Modern `durable_object` scheduling, SQLite DO `exports`, `ssh: { enabled: false }`, `secrets.required`, optional `federated_credentials` |
+| `src/index.ts` | Minimal ~55-line `DurableObject` + `WorkerEntrypoint` delegating to `@openshell/cloudflare-runtime`, gated by `OPENSHELL_CONTROL_TOKEN` and logging OCSF JSON |
+| `wrangler.jsonc` | Modern `durable_object` scheduling, SQLite DO `exports`, `ssh: { enabled: false }`, `secrets.required` (including `OPENSHELL_CONTROL_TOKEN`), optional `federated_credentials` |
 | `cloudflare.config.ts` | Equivalent `cf` CLI config (`schedulingPolicy: "durable-object"`) |
 | `container/Dockerfile` | Installs `ca-certificates` + `util-linux`, saves clean OS CA bundle for snapshot hygiene, creates non-root `sandbox` user |
 | `container/openshell-bootstrap.sh` | Waits for ephemeral CA, restores clean bundle (no stale CA accumulation across snapshots), probes Landlock, drops caps via `setpriv` |
@@ -141,6 +141,7 @@ const yamlCompiler = OpenShellWasmCompiler.fromModuleSync(wasmModule);
 
 export class SandboxDO extends DurableObject<Env> {
   private readonly controller: OpenShellSandboxController;
+  private readonly ready: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
@@ -149,11 +150,19 @@ export class SandboxDO extends DurableObject<Env> {
       ir: INITIAL_POLICY_IR,
       controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN },
       yamlCompiler,
+      controlAuthToken: env.OPENSHELL_CONTROL_TOKEN,
+      requireControlAuth: true,
       // Optional: OpenShell external API credential profiles (e.g. GitHub, OpenAI, Anthropic)
       providerYamls: [GITHUB_PROVIDER_YAML],
       createOutboundBinding: (props) => ctx.exports.OutboundHandler({ props }),
     });
-    ctx.blockConcurrencyWhile(() => this.controller.onDurableObjectWake());
+    // Note: onDurableObjectWake() calls ctx.blockConcurrencyWhile internally.
+    this.ready = this.controller.onDurableObjectWake();
+  }
+
+  override async fetch(request: Request): Promise<Response> {
+    await this.ready;
+    return this.controller.handleControlRequest(request);
   }
 }
 ```
@@ -168,16 +177,16 @@ export class SandboxDO extends DurableObject<Env> {
 | **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | ✅ **Supported** |
 | **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | ✅ **Supported** |
 | **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | ✅ **Supported** |
-| **L7 MCP** (`2025-03-26`..`2026-07-28`, legacy 64-msg batch cap, POST-only `2026-07-28`, `strict_tool_names`, `tool` rules) | [`l7/mcp.ts`](./packages/runtime/src/l7/mcp.ts) | ✅ **Supported** |
-| **L7 JSON-RPC & SQL (audit-only)** | [`l7/jsonrpc.ts`](./packages/runtime/src/l7/jsonrpc.ts) | ✅ **Supported** |
+| **L7 MCP** (`2025-03-26`..`2026-07-28`, legacy 64-msg batch cap, POST-only & header-bound `2026-07-28`, `strict_tool_names`, `tool` rules) | [`l7/mcp.ts`](./packages/runtime/src/l7/mcp.ts) | ✅ **Supported** |
+| **L7 JSON-RPC** | [`l7/jsonrpc.ts`](./packages/runtime/src/l7/jsonrpc.ts) | ✅ **Supported** |
 | **Credential Placeholders & Binding** (`openshell:resolve:env:*`, `v<REV>_*`, `s<HANDLE>_*`, provider aliases, `auth_style`, `BodyPlaceholderGuard`, `request_body_credential_rewrite`, CWE-113) | Out-of-VM [`credentials.ts`](./packages/runtime/src/credentials.ts) + Workers Secrets / Secrets Store + `redirect: "manual"` | ✅ **Supported** |
 | **AWS SigV4 Proxy Re-Signing & Zero-Secret OIDC** (`sigv4`, `sigv4:body`, `sigv4:no_body`) | Pure WebCrypto `crypto.subtle` SigV4 signer **or** Cloudflare Federated Credentials (`aws`, `google-cloud`, `anthropic`, `openai`) | ✅ **Supported** |
-| **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | ✅ **Supported** |
-| **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | ✅ **Supported** |
+| **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`, ReDoS complexity guard) | ✅ **Supported** |
+| **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + serialized intercept prop re-binding (including revoked targets) + OCSF `5019` (JSON IR or Wasm YAML) | ✅ **Supported** |
 | **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | ✅ **Supported** |
 | **`filesystem_policy` & `landlock`** | The bootstrap drops capabilities with `setpriv` and checks for Landlock. Strict mode rejects `hard_requirement`. | Requires [Landlock ABI 3+ in the guest](https://github.com/cloudflare/containers/issues/274) |
-| **`binaries:` Per-Binary Egress Rules** | `/**` applies to the whole VM. Strict mode rejects specific executable paths unless you opt into VM-wide rules with `--allow-vm-scoped-binaries`. | Per microVM only |
-| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | The adapter intercepts HTTP and HTTPS. Strict mode rejects raw TCP, TLS passthrough, and WebSocket inspection rules. | TCP interception is gated by [`workerd_experimental`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349). WebSockets need upgrade forwarding. |
+| **`binaries:` Per-Binary Egress Rules** | `/**` applies to the whole VM. Empty `binaries: []` fails closed. Strict mode rejects specific executable paths unless you opt into VM-wide rules with `--allow-vm-scoped-binaries`. | Per microVM only |
+| **`protocol: tcp` / `tls: skip` / `websocket` / `sql` / `allowed_ips`** | The adapter intercepts HTTP and HTTPS by hostname. Strict mode rejects raw TCP, TLS passthrough, WebSocket/SQL wire inspection, IP literals, and `allowed_ips` (Workers `fetch()` cannot inspect resolved destination IPs). | TCP interception is gated by [`workerd_experimental`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349). WebSockets need upgrade forwarding. |
 
 ### Current compatibility limits
 
@@ -185,6 +194,8 @@ export class SandboxDO extends DurableObject<Env> {
 |---|---|---|
 | Raw TCP and TLS passthrough | Make [`interceptOutboundTcp()`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349) generally available and add hostname routing for domain-specific rules. | PostgreSQL, Redis, SSH, and clients that pin certificates |
 | Outbound WebSockets | Forward `101 Switching Protocols` upgrades through `interceptOutboundHttp(s)` so Workers can inspect frames using `WebSocketPair`. | WebSocket-based MCP tools |
+| Resolved-IP pinning (`allowed_ips`) | Expose resolved destination IP enforcement on Workers `fetch()` or route through Cloudflare Workers VPC / Tunnel bindings. | Restricting a DNS hostname to specific CIDR blocks |
+| Wildcard TLS SNI telemetry | Exact-mode HTTPS intercepts bind per-target `expectedSniHost`, whereas wildcard (`*`) HTTPS intercepts cannot observe TLS SNI separately from HTTP `Host` in `workerd`. | Detecting SNI/`Host` spoofing under wildcard hot-reload mode |
 | Filesystem rules | Enable [Landlock ABI 3+](https://github.com/cloudflare/containers/issues/274) in the guest kernel and apply filesystem rules before the agent starts. | Let an agent edit code while keeping its test suite read-only. |
 | Per-binary egress | Identify which process opened each outbound connection. Today, tools with different permissions can run in separate containers. | Allow `git` to reach GitHub while restricting other tools. |
 
@@ -198,14 +209,14 @@ Every commit is verified across **Rust, WebAssembly, VoidZero (`oxfmt` / `oxlint
 npm run verify && npm run test:workerd && cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-| Verification Layer | What It Proves | Result |
+| Verification Layer | What It Checks | Result |
 |---|---|---|
-| **Upstream Parser Parity** (`crates/openshell-cf-ir`) | Imports `ai-openshell/openshell`'s actual `openshell-policy-schema` crate (`#![forbid(unsafe_code)]`, `clippy::pedantic -D warnings`) | **17/17 Rust tests, 0 clippy warnings** |
-| **Oxc Static Codegen Proof** (`crates/openshell-cf-cli`) | Every generated `.ts` file is parsed and round-trip verified in-process by `oxc_parser 0.165.1` + `oxc_codegen 0.165.1` | **0 syntax errors statically** |
+| **Upstream Parser Parity** (`crates/openshell-cf-ir`) | Imports `ai-openshell/openshell`'s actual `openshell-policy-schema` crate (`#![forbid(unsafe_code)]`, `clippy::pedantic -D warnings`) | **All Rust tests passing, 0 clippy warnings** |
+| **Oxc Static AST Verification** (`crates/openshell-cf-cli`) | Every generated `.ts` file is parsed and round-trip verified in-process by `oxc_parser 0.165.1` + `oxc_codegen 0.165.1` | **0 syntax errors** |
 | **Canonical IR Contract** ([`spec/policy-ir.schema.json`](./spec/policy-ir.schema.json)) | Every native CLI & Wasm `PolicyIR` output is validated against Draft 2020-12 JSON Schema via `ajv` | **100% schema valid** |
 | **Official OCSF v1.8.0 Schemas** ([`conformance/ocsf-v1.8.0/`](./conformance/ocsf-v1.8.0)) | Every emitted `4001`, `4002`, `4002+trace`, `2004`, and `5019` event validates against all 5 official upstream JSON Schemas | **100% schema valid** |
 | **Upstream Policy Conformance** ([`conformance/scenarios.json`](./conformance/scenarios.json)) | **45** traceable upstream scenarios compiled via the real Rust binary and executed in `@openshell/cloudflare-runtime` | **45/45 passing** |
-| **Security Property Fuzzing** ([`properties.test.ts`](./packages/runtime/tests/properties.test.ts)) | `fast-check`: CVE-2026-65092 path normalization (350 runs), zero raw/URL/Base64 secret leakage (120 runs), `< 25 ms` on 256 KiB ReDoS payloads & multi-star globs, SigV4 invariants (60 runs) | **100% passing** |
+| **Security Property Fuzzing** ([`properties.test.ts`](./packages/runtime/tests/properties.test.ts)) | `fast-check`: CVE-2026-65092 path normalization & double-encoding resistance, zero raw/URL/Base64 secret leakage, bounded performance on 256 KiB ReDoS & multi-star glob payloads, SigV4 invariants | **100% passing** |
 | **Generated-Project E2E** ([`generated-project-smoke.test.ts`](./packages/runtime/tests/generated-project-smoke.test.ts)) | Compiles `sre-agent` & `github-readonly` and actually runs their auto-generated `tests/policy.test.ts` + `oxlint` | **23/23 auto-generated tests passing** |
 | **Real `workerd` Integration** ([`packages/runtime/workerd-smoke/`](./packages/runtime/workerd-smoke)) | Runs real SQLite `DurableObject`, `WorkerEntrypoint`, `workerd` WebCrypto SigV4, live `openshell_cf_wasm.wasm` YAML hot-reload, and `evictDurableObject` persistence inside local `workerd` via `@cloudflare/vitest-plugin` | **4/4 real `workerd` tests passing** |
 | **VoidZero Static Hygiene** | `oxfmt --check`, `oxlint` (139 rules), strict `tsc --noEmit`, `tsdown` bundle | **0 warnings, 0 errors** |
@@ -223,20 +234,20 @@ openshell-cloudflare/
 ├── crates/
 │   ├── openshell-cf-ir/           # Upstream openshell-policy-schema -> validator -> compat -> PolicyIR
 │   ├── openshell-cf-cli/          # Single-binary `openshell-cf` CLI + in-process Oxc verifier + project generator
-│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (300.9 KiB gzipped) for live YAML in workerd
+│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build for live YAML in workerd
 ├── packages/
-│   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS, 37.75 kB gzipped)
+│   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS)
 │       ├── src/
 │       │   ├── ir.ts              # PolicyIR v1 types + runtime invariant guard
 │       │   ├── match.ts           # Iterative 2-row DP globs, CVE-2026-65092 path normalizer, CIDR/SSRF gates
 │       │   ├── l7/                # Per-protocol evaluators: rest.ts, graphql.ts, mcp.ts, jsonrpc.ts
 │       │   ├── credentials.ts     # Linear-time placeholder broker, BodyPlaceholderGuard, WebCrypto SigV4
-│       │   ├── middleware.ts      # Built-in openshell/regex & content-guard stage
+│       │   ├── middleware.ts      # Built-in openshell/regex (with ReDoS guard) & content-guard stage
 │       │   ├── ocsf.ts            # Official OCSF v1.8.0 emitter + linear-time scrubber
 │       │   ├── engine.ts          # Pure `(PolicyIR, Request) -> Decision` engine
 │       │   ├── cloudflare.ts      # DurableObject & WorkerEntrypoint adapters (JSON IR & Wasm YAML hot-reload)
 │       │   └── wasm.ts            # Zero-dependency WebAssembly bridge (`OpenShellWasmCompiler`)
-│       ├── tests/                 # 70 Vitest tests (Rust->TS IR, Wasm parity, E2E codegen, OCSF, 45 conformance, fast-check, DO)
+│       ├── tests/                 # Vitest suite (Rust->TS IR, Wasm parity, E2E codegen, OCSF, 45 conformance, security regressions, fast-check, DO)
 │       └── workerd-smoke/         # Real Cloudflare workerd integration smoke test (SQLite DO + WebCrypto + Wasm YAML)
 ├── conformance/
 │   ├── ocsf-v1.8.0/               # 5 OCSF v1.8.0 JSON schemas from OpenShell
@@ -259,7 +270,7 @@ Running `openshell-cf compile examples/github-readonly/policy.yaml --provider ex
 
 ```ts
 // SPDX-License-Identifier: Apache-2.0
-// Generated by openshell-cf | Policy SHA-256: cbf227405035a0856ab27cc9c309e7bbd4d54191f0b72c831f208a8a6f896668
+// Generated by openshell-cf
 
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import {
@@ -271,9 +282,11 @@ import {
 import rawPolicyIr from "../policy.ir.json";
 
 const POLICY_IR = rawPolicyIr as unknown as PolicyIR;
+const logOcsf = (event: unknown): void => console.log(JSON.stringify(event));
 
 export interface Env {
   SANDBOX: DurableObjectNamespace<OpenShellSandboxDO>;
+  OPENSHELL_CONTROL_TOKEN?: string;
   GH_TOKEN?: string;
   GITHUB_TOKEN?: string;
   OPENSHELL_CONTROL_TOKEN?: string;
@@ -282,7 +295,11 @@ export interface Env {
 
 export class OpenShellOutboundHandler extends WorkerEntrypoint<Env, OutboundControllerProps> {
   override async fetch(request: Request): Promise<Response> {
-    const handler = createOpenShellOutboundHandler({ env: this.env, props: this.ctx.props });
+    const handler = createOpenShellOutboundHandler({
+      env: this.env,
+      props: this.ctx.props,
+      onEvent: logOcsf,
+    });
     return handler.fetch(request);
   }
 }
@@ -297,6 +314,7 @@ export class OpenShellSandboxDO extends DurableObject<Env> {
       ctx,
       ir: POLICY_IR,
       controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN },
+      onEvent: logOcsf,
       createOutboundBinding: (props) => this.ctx.exports.OpenShellOutboundHandler({ props }),
     });
     this.ready = this.controller.onDurableObjectWake();

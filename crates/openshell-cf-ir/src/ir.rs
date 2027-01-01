@@ -99,7 +99,7 @@ pub enum InterceptKind {
 
 /// Enforceable HTTP/HTTPS protocol compiled into `PolicyIR`.
 ///
-/// Notice that `tcp` and `websocket` are intentionally unrepresentable here.
+/// Notice that `tcp`, `websocket`, and `sql` are intentionally unrepresentable here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CompiledProtocol {
     #[serde(rename = "http-l4")]
@@ -112,8 +112,6 @@ pub enum CompiledProtocol {
     Mcp,
     #[serde(rename = "json-rpc")]
     JsonRpc,
-    #[serde(rename = "sql")]
-    Sql,
 }
 
 /// Policy enforcement mode.

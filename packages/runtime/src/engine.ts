@@ -16,6 +16,8 @@
 
 import {
   isCredentialAuthorizedForEndpoint,
+  MAX_REWRITE_BODY_BYTES,
+  MAX_SIGV4_BODY_BYTES,
   resolveRequestCredentials,
   signAwsSigV4,
   type SecretResolver,
@@ -31,7 +33,6 @@ import {
   evaluateJsonRpc,
   evaluateMcp,
   evaluateRest,
-  evaluateSql,
   type L7Decision,
 } from "./l7/index.js";
 import {
@@ -41,6 +42,7 @@ import {
   isIpLiteral,
   matchEndpointSelectorPath,
   matchHostPattern,
+  normalizeDotSegmentsOnly,
   normalizeHostname,
   normalizeRequestPath,
 } from "./match.js";
@@ -56,6 +58,7 @@ import {
 } from "./ocsf.js";
 
 const NON_WS_HTTP_L7_PROTOCOLS = new Set<string>(["rest", "graphql", "mcp", "json-rpc"]);
+const DEFAULT_L7_MAX_BODY_BYTES = 65_536;
 
 export const DEFAULT_MAX_INSPECT_REQUEST_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_MAX_INSPECT_RESPONSE_BYTES = 1 * 1024 * 1024;
@@ -95,6 +98,7 @@ export interface OutboundDecisionResult {
 interface MatchedEndpointCandidate {
   endpoint: EndpointIr;
   normalizedPath?: string;
+  encodedPath?: string;
   pathError?: string;
 }
 
@@ -123,7 +127,14 @@ function parseHostHeaderHostname(hostHeader: string): string {
   return normalizeHostname(trimmed);
 }
 
-function isTextLikeResponse(contentType: string | null): boolean {
+function isSseResponse(contentType: string | null): boolean {
+  if (!contentType) {
+    return false;
+  }
+  return contentType.split(";")[0]!.trim().toLowerCase() === "text/event-stream";
+}
+
+function isInspectableTextResponse(contentType: string | null): boolean {
   if (!contentType) {
     return false;
   }
@@ -184,7 +195,7 @@ export async function readBoundedBodyBytes(
     if (value && value.byteLength > 0) {
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel();
+        await reader.cancel().catch(() => {});
         return false;
       }
       chunks.push(value);
@@ -203,6 +214,12 @@ export async function readBoundedBodyBytes(
     return { ok: false, byteLength: total };
   }
 
+  if (total === 0) {
+    return { ok: true, bytes: new Uint8Array(0) };
+  }
+  if (chunks.length === 1) {
+    return { ok: true, bytes: chunks[0]! };
+  }
   const combined = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -586,17 +603,17 @@ export class OpenShellRuntimeEngine {
     const bestCandidates = candidates.filter((c) => c.endpoint.specificityScore === bestScore);
     const chosen = bestCandidates[0]!;
     const ep = chosen.endpoint;
+    const bestEndpoints = bestCandidates.map((c) => c.endpoint);
     const matchedPolicies = [
       ...new Set(bestCandidates.map((c) => c.endpoint.policyName)),
     ].toSorted();
     const policyName = matchedPolicies.length === 1 ? matchedPolicies[0]! : "-";
 
-    // Optional strict binary-scope guard when VM-scoped enforcement is opted out
+    // Optional strict binary-scope guard when VM-scoped enforcement is opted out.
+    // Empty `binaries: []` matches NO binary in OpenShell (already excluded in findMatchingEndpoints).
     if (!this.allowVmScopedBinaries) {
-      const hasVmWidePolicy = bestCandidates.some(
-        (c) =>
-          c.endpoint.binaries.length === 0 ||
-          c.endpoint.binaries.some((b) => b === "/**" || b === "**"),
+      const hasVmWidePolicy = bestCandidates.some((c) =>
+        c.endpoint.binaries.some((b) => b === "/**" || b === "**"),
       );
       if (!hasVmWidePolicy) {
         emit(
@@ -638,51 +655,67 @@ export class OpenShellRuntimeEngine {
       }
     }
 
-    // Check allowedIps when destination is an IP literal
-    if (
-      isIpLiteral(hostname) &&
-      ep.allowedIps &&
-      ep.allowedIps.length > 0 &&
-      !ep.allowedIps.some((cidr) => isIpInCidr(hostname, cidr))
-    ) {
-      const statusDetail = `resolves to ${hostname} which is not in allowedIps, connection rejected`;
-      emit(
-        createHttpActivityEvent({
-          context: this.deviceContext,
-          severityId: 3,
-          statusId: 2,
-          actionId: 2,
-          dispositionId: 2,
-          message: `Outbound request to ${hostname}:${port} denied: IP not in allowedIps`,
-          statusDetail,
-          method,
-          scheme,
-          hostname,
-          port,
-          path: url.pathname,
-          responseCode: 403,
-          firewallRuleName: policyName,
-          firewallRuleType: "opa",
-          generation: ir.generation,
-          policyHash: ir.policyHash,
+    // Fail closed if any matched endpoint restricts allowedIps:
+    // - For IP literals, enforce CIDR containment.
+    // - For DNS hostnames, Workers fetch() does not expose resolved destination IPs,
+    //   so allowedIps cannot be verified at runtime and must fail closed.
+    const endpointsWithAllowedIps = bestEndpoints.filter(
+      (candidateEp) => candidateEp.allowedIps && candidateEp.allowedIps.length > 0,
+    );
+    if (endpointsWithAllowedIps.length > 0) {
+      const ipDisallowed = isIpLiteral(hostname)
+        ? endpointsWithAllowedIps.some(
+            (candidateEp) => !candidateEp.allowedIps!.some((cidr) => isIpInCidr(hostname, cidr)),
+          )
+        : true;
+      if (ipDisallowed) {
+        const statusDetail = isIpLiteral(hostname)
+          ? `resolves to ${hostname} which is not in allowedIps, connection rejected`
+          : "allowedIps cannot be verified for DNS hostnames in Cloudflare Workers fetch()";
+        emit(
+          createHttpActivityEvent({
+            context: this.deviceContext,
+            severityId: 3,
+            statusId: 2,
+            actionId: 2,
+            dispositionId: 2,
+            message: `Outbound request to ${hostname}:${port} denied: ${statusDetail}`,
+            statusDetail,
+            method,
+            scheme,
+            hostname,
+            port,
+            path: url.pathname,
+            responseCode: 403,
+            firewallRuleName: policyName,
+            firewallRuleType: "opa",
+            generation: ir.generation,
+            policyHash: ir.policyHash,
+            matchedPolicies,
+            correlationUid: correlationId,
+            requestSequence: nextSeq(),
+          }),
+        );
+        return {
+          response: jsonErrorResponse(403, "allowed_ips_denied", statusDetail),
+          allowed: false,
+          policyName,
           matchedPolicies,
-          correlationUid: correlationId,
-          requestSequence: nextSeq(),
-        }),
-      );
-      return {
-        response: jsonErrorResponse(403, "allowed_ips_denied", statusDetail),
-        allowed: false,
-        policyName,
-        matchedPolicies,
-        events,
-        correlationId,
-      };
+          events,
+          correlationId,
+        };
+      }
     }
 
-    // Path normalization failure (e.g., forbidden `%2F` or NUL/backslash)
-    if (chosen.pathError || chosen.normalizedPath === undefined) {
-      const statusDetail = chosen.pathError ?? "request-target path normalization failed";
+    // Path normalization failure on ANY equally specific matched endpoint fails closed
+    // (prevents a stricter `allowEncodedSlash: false` endpoint from being bypassed by a sibling).
+    const pathErrorCandidate = bestCandidates.find(
+      (c) =>
+        c.pathError !== undefined || c.normalizedPath === undefined || c.encodedPath === undefined,
+    );
+    if (pathErrorCandidate) {
+      const statusDetail =
+        pathErrorCandidate.pathError ?? "request-target path normalization failed";
       emit(
         createHttpActivityEvent({
           context: this.deviceContext,
@@ -717,14 +750,16 @@ export class OpenShellRuntimeEngine {
       };
     }
 
-    const normalizedPath = chosen.normalizedPath;
+    const normalizedPath = chosen.normalizedPath!;
+    const encodedPath = chosen.encodedPath!;
+    const allowEncodedSlash = bestEndpoints.every((e) => e.allowEncodedSlash);
 
     // 5. Reject HTTP `Upgrade` on non-WebSocket HTTP L7 endpoints
     const upgradeHeader = request.headers.get("upgrade");
     if (
       upgradeHeader &&
       upgradeHeader.trim().length > 0 &&
-      NON_WS_HTTP_L7_PROTOCOLS.has(ep.protocol)
+      bestEndpoints.some((e) => NON_WS_HTTP_L7_PROTOCOLS.has(e.protocol))
     ) {
       const statusDetail = "http upgrade not allowed on non-websocket l7 endpoint";
       emit(
@@ -761,43 +796,157 @@ export class OpenShellRuntimeEngine {
       };
     }
 
-    // 6. Buffer request body once (bounded) when required for L7, middlewares, credentials, or SigV4
+    // 6. Determine exact bounded body inspection requirement (never buffer unbounded streams or sigv4:no_body)
     const matchingMiddlewares = getMatchingMiddlewares(ir.middlewares, hostname);
     const hasMiddlewares = matchingMiddlewares.length > 0;
+    const credentialSigning = bestEndpoints.find((e) => e.credentialSigning)?.credentialSigning;
+    const anyBodyRewrite = bestEndpoints.some((e) => e.requestBodyCredentialRewrite);
+    const allAllowUninspectedCreds = bestEndpoints.every((e) => e.allowUninspectedCredentials);
+    const incomingContentSha = credentialSigning
+      ? request.headers.get("x-amz-content-sha256")?.trim()
+      : undefined;
+
+    const sigv4NeedsBody =
+      credentialSigning !== undefined &&
+      credentialSigning.mode !== "sigv4:no_body" &&
+      !(
+        credentialSigning.mode === "sigv4" &&
+        (incomingContentSha === "UNSIGNED-PAYLOAD" ||
+          incomingContentSha === "STREAMING-UNSIGNED-PAYLOAD-TRAILER")
+      );
+
+    const needsL7Body = bestEndpoints.some(
+      (e) => e.protocol === "graphql" || e.protocol === "mcp" || e.protocol === "json-rpc",
+    );
+    const needsBodyPlaceholderGuard =
+      ir.credentials.length > 0 &&
+      !allAllowUninspectedCreds &&
+      credentialSigning?.mode !== "sigv4:no_body";
+
     const needsBodyInspection =
-      ep.protocol === "graphql" ||
-      ep.protocol === "mcp" ||
-      ep.protocol === "json-rpc" ||
-      ep.protocol === "sql" ||
+      needsL7Body ||
       hasMiddlewares ||
-      ep.requestBodyCredentialRewrite ||
-      ep.credentialSigning !== undefined ||
-      ir.credentials.length > 0;
+      anyBodyRewrite ||
+      sigv4NeedsBody ||
+      needsBodyPlaceholderGuard;
 
     let bodyBytes: Uint8Array | null = null;
     let bodyText: string | undefined;
 
     if (needsBodyInspection && method !== "GET" && method !== "HEAD" && request.body !== null) {
-      const readRes = await readBoundedBodyBytes(request, this.maxInspectRequestBytes);
+      let l7MaxBytes = 0;
+      for (const candidateEp of bestEndpoints) {
+        if (candidateEp.protocol === "graphql") {
+          l7MaxBytes = Math.max(
+            l7MaxBytes,
+            candidateEp.graphql && candidateEp.graphql.maxBodyBytes > 0
+              ? candidateEp.graphql.maxBodyBytes
+              : DEFAULT_L7_MAX_BODY_BYTES,
+          );
+        } else if (candidateEp.protocol === "mcp") {
+          l7MaxBytes = Math.max(
+            l7MaxBytes,
+            candidateEp.mcp && candidateEp.mcp.maxBodyBytes > 0
+              ? candidateEp.mcp.maxBodyBytes
+              : DEFAULT_L7_MAX_BODY_BYTES,
+          );
+        } else if (candidateEp.protocol === "json-rpc") {
+          l7MaxBytes = Math.max(
+            l7MaxBytes,
+            candidateEp.jsonRpcMaxBodyBytes && candidateEp.jsonRpcMaxBodyBytes > 0
+              ? candidateEp.jsonRpcMaxBodyBytes
+              : DEFAULT_L7_MAX_BODY_BYTES,
+          );
+        }
+      }
+
+      const allMatchedL7Body = bestEndpoints.every(
+        (e) => e.protocol === "graphql" || e.protocol === "mcp" || e.protocol === "json-rpc",
+      );
+      const anyEnforcedL7Body = bestEndpoints.some(
+        (e) =>
+          (e.protocol === "graphql" || e.protocol === "mcp" || e.protocol === "json-rpc") &&
+          e.enforcement === "enforce",
+      );
+
+      let policyMaxBytes = l7MaxBytes;
+      let isStrictL7Cap = false;
+      if (allMatchedL7Body && anyEnforcedL7Body && l7MaxBytes > 0) {
+        // Every matched endpoint will deterministically reject bodies > l7MaxBytes;
+        // never inflate the stream buffer above l7MaxBytes just because other
+        // endpoints in the IR declare credentials.
+        policyMaxBytes = l7MaxBytes;
+        isStrictL7Cap = true;
+        if (
+          (hasMiddlewares || anyBodyRewrite || needsBodyPlaceholderGuard) &&
+          MAX_REWRITE_BODY_BYTES < policyMaxBytes
+        ) {
+          policyMaxBytes = MAX_REWRITE_BODY_BYTES;
+          isStrictL7Cap = false;
+        }
+      } else {
+        if (hasMiddlewares || anyBodyRewrite || needsBodyPlaceholderGuard) {
+          policyMaxBytes = Math.max(policyMaxBytes, MAX_REWRITE_BODY_BYTES);
+        }
+        if (sigv4NeedsBody) {
+          policyMaxBytes = Math.max(policyMaxBytes, MAX_SIGV4_BODY_BYTES);
+        }
+        if (policyMaxBytes <= 0) {
+          policyMaxBytes = MAX_REWRITE_BODY_BYTES;
+        }
+      }
+
+      const cappedByInspectLimit = this.maxInspectRequestBytes < policyMaxBytes;
+      const effectiveMaxBytes = cappedByInspectLimit ? this.maxInspectRequestBytes : policyMaxBytes;
+
+      const readRes = await readBoundedBodyBytes(request, effectiveMaxBytes);
       if (!readRes.ok) {
-        const msg = `Outbound request body (${readRes.byteLength} bytes) exceeds inspection limit (${this.maxInspectRequestBytes} bytes)`;
+        const statusCode = cappedByInspectLimit ? 413 : 403;
+        const errorCode = cappedByInspectLimit
+          ? "request_body_too_large"
+          : isStrictL7Cap
+            ? "l7_policy_denied"
+            : sigv4NeedsBody
+              ? "sigv4_signing_failed"
+              : "traffic_uninspectable";
+        const message = cappedByInspectLimit
+          ? `Outbound request body (${readRes.byteLength} bytes) exceeds inspection limit (${effectiveMaxBytes} bytes)`
+          : `Request body exceeds inspection buffer limit (${effectiveMaxBytes} bytes)`;
+        if (errorCode === "traffic_uninspectable") {
+          emit(
+            createTrafficUninspectableFinding({
+              context: this.deviceContext,
+              policy: policyName,
+              host: hostname,
+              surface: "http-request-body",
+              reason: message,
+              correlationUid: correlationId,
+            }),
+          );
+        }
         emit(
           createHttpActivityEvent({
             context: this.deviceContext,
-            severityId: 3,
+            severityId: cappedByInspectLimit ? 3 : 4,
             statusId: 2,
             actionId: 2,
             dispositionId: 2,
-            message: msg,
-            statusDetail: "request_body_too_large",
+            message: cappedByInspectLimit
+              ? message
+              : `Outbound request to ${hostname}${normalizedPath} denied: ${message}`,
+            statusDetail: errorCode,
             method,
             scheme,
             hostname,
             port,
             path: normalizedPath,
-            responseCode: 413,
+            responseCode: statusCode,
             firewallRuleName: policyName,
-            firewallRuleType: "mechanistic",
+            firewallRuleType: cappedByInspectLimit
+              ? "mechanistic"
+              : errorCode === "l7_policy_denied"
+                ? "opa"
+                : "credential-binding",
             generation: ir.generation,
             policyHash: ir.policyHash,
             matchedPolicies,
@@ -806,7 +955,7 @@ export class OpenShellRuntimeEngine {
           }),
         );
         return {
-          response: jsonErrorResponse(413, "request_body_too_large", msg),
+          response: jsonErrorResponse(statusCode, errorCode, message),
           allowed: false,
           policyName,
           matchedPolicies,
@@ -814,16 +963,18 @@ export class OpenShellRuntimeEngine {
           correlationId,
         };
       }
+
       if (readRes.bytes.byteLength > 0) {
         bodyBytes = readRes.bytes;
         bodyText = textDecoder.decode(bodyBytes);
       }
     }
 
-    // 7. L7 Protocol Inspection (`audit` vs `enforce`)
+    // 7. L7 Protocol Inspection across ALL equally specific matched endpoints
+    // (`denyRules` dominate `allow`, and `enforce` dominates `audit`)
     let auditViolation: string | undefined;
-    const l7Decision = this.evaluateEndpointL7(
-      ep,
+    const l7Outcome = this.evaluateMatchedEndpointsL7(
+      bestEndpoints,
       method,
       normalizedPath,
       url.searchParams,
@@ -831,9 +982,8 @@ export class OpenShellRuntimeEngine {
       bodyText ?? "",
     );
 
-    if (l7Decision && !l7Decision.allowed) {
-      const enforceBlock = ep.enforcement === "enforce" && ep.protocol !== "sql";
-      if (enforceBlock) {
+    if (l7Outcome && !l7Outcome.allowed) {
+      if (l7Outcome.enforceBlock) {
         emit(
           createHttpActivityEvent({
             context: this.deviceContext,
@@ -841,8 +991,8 @@ export class OpenShellRuntimeEngine {
             statusId: 2,
             actionId: 2,
             dispositionId: 2,
-            message: `Outbound ${ep.protocol} request to ${hostname}${normalizedPath} denied: ${l7Decision.reason}`,
-            statusDetail: l7Decision.reason,
+            message: `Outbound ${ep.protocol} request to ${hostname}${normalizedPath} denied: ${l7Outcome.reason}`,
+            statusDetail: l7Outcome.reason,
             method,
             scheme,
             hostname,
@@ -859,7 +1009,7 @@ export class OpenShellRuntimeEngine {
           }),
         );
         return {
-          response: jsonErrorResponse(403, "l7_policy_denied", l7Decision.reason),
+          response: jsonErrorResponse(403, "l7_policy_denied", l7Outcome.reason),
           allowed: false,
           policyName,
           matchedPolicies,
@@ -867,16 +1017,54 @@ export class OpenShellRuntimeEngine {
           correlationId,
         };
       }
-      auditViolation = l7Decision.reason;
+      auditViolation = l7Outcome.reason;
     }
 
-    // 8. Request-phase middlewares
+    // 8. Wire-safe URL canonicalization & post-condition round-trip check
     let workingHeaders = new Headers(request.headers);
     let workingUrl = new URL(url.toString());
-    workingUrl.pathname = normalizedPath;
+    workingUrl.pathname = encodedPath;
 
+    const verifyNorm = normalizeRequestPath(workingUrl.pathname, allowEncodedSlash);
+    if (!verifyNorm.ok || verifyNorm.path !== normalizedPath) {
+      const statusDetail = "canonical request-target failed URL round-trip verification";
+      emit(
+        createHttpActivityEvent({
+          context: this.deviceContext,
+          severityId: 4,
+          statusId: 2,
+          actionId: 2,
+          dispositionId: 2,
+          message: `Outbound request to ${hostname} denied: ${statusDetail}`,
+          statusDetail,
+          method,
+          scheme,
+          hostname,
+          port,
+          path: normalizedPath,
+          responseCode: 403,
+          firewallRuleName: policyName,
+          firewallRuleType: "mechanistic",
+          generation: ir.generation,
+          policyHash: ir.policyHash,
+          matchedPolicies,
+          correlationUid: correlationId,
+          requestSequence: nextSeq(),
+        }),
+      );
+      return {
+        response: jsonErrorResponse(403, "invalid_request_path", statusDetail),
+        allowed: false,
+        policyName,
+        matchedPolicies,
+        events,
+        correlationId,
+      };
+    }
+
+    // 9. Request-phase middlewares
     if (hasMiddlewares) {
-      const mwRes = runMiddlewares(ir.middlewares, hostname, "request", {
+      const mwRes = runMiddlewares(matchingMiddlewares, hostname, "request", {
         headers: workingHeaders,
         bodyText,
       });
@@ -927,22 +1115,19 @@ export class OpenShellRuntimeEngine {
       }
     }
 
-    // 9. Federated OIDC fetcher lookup & SigV4 incoming auth header stripping
-    const federatedMatch = this.findFederatedFetcher(ep);
+    // 10. Federated OIDC fetcher lookup & SigV4 incoming auth header stripping
+    const federatedMatch = this.findFederatedFetcher(bestEndpoints);
 
-    const sigv4IncomingContentSha = ep.credentialSigning
+    const sigv4IncomingContentSha = credentialSigning
       ? workingHeaders.get("x-amz-content-sha256")
       : null;
-    if (ep.credentialSigning) {
+    if (credentialSigning) {
       workingHeaders.delete("authorization");
       workingHeaders.delete("x-amz-security-token");
     }
 
-    if (federatedMatch) {
-      this.stripFederatedPlaceholderHeaders(workingHeaders, federatedMatch.credentials);
-    }
-
-    // 10. Credential placeholder resolution & BodyPlaceholderGuard
+    // 11. Credential placeholder resolution & BodyPlaceholderGuard
+    // (Federated credentials still undergo full endpoint & placement validation before stripping!)
     const credRes = await resolveRequestCredentials({
       url: workingUrl,
       normalizedPath,
@@ -950,7 +1135,9 @@ export class OpenShellRuntimeEngine {
       bodyText,
       bodyBytesLength: bodyBytes?.byteLength,
       endpoint: ep,
+      authorizedEndpoints: bestEndpoints,
       credentials: ir.credentials,
+      federatedCredentials: federatedMatch?.credentials,
       resolveSecret: this.resolveSecret,
     });
 
@@ -1025,15 +1212,29 @@ export class OpenShellRuntimeEngine {
 
     workingUrl = credRes.url;
     workingHeaders = credRes.headers;
+    const allResolvedSecrets: string[] = [
+      ...credRes.resolvedPathSlots,
+      ...credRes.resolvedSecretValues,
+    ];
     if (credRes.bodyModified && credRes.bodyText !== undefined) {
       bodyText = credRes.bodyText;
       bodyBytes = textEncoder.encode(bodyText);
       workingHeaders.delete("content-length");
     }
 
-    // 11. AWS SigV4 Proxy Re-Signing (when not handled by a federated binding)
-    if (ep.credentialSigning && !federatedMatch) {
-      if (scheme === "http" && !ep.allowPlaintextCredentials) {
+    // Prepare W3C trace context BEFORE SigV4 signing so `tracestate` is stripped
+    // before computing SignedHeaders (preventing post-sign header mutation).
+    const forwardRequestId = bestEndpoints.some((e) => e.forwardRequestId);
+    const forwardTraceContext = bestEndpoints.some((e) => e.forwardTraceContext);
+    let traceId: string | undefined;
+    if (forwardTraceContext) {
+      workingHeaders.delete("tracestate");
+    }
+
+    // 12. AWS SigV4 Proxy Re-Signing (when not handled by a federated binding)
+    if (credentialSigning && !federatedMatch) {
+      const allowPlaintext = bestEndpoints.some((e) => e.allowPlaintextCredentials);
+      if (scheme === "http" && !allowPlaintext) {
         const msg =
           "AWS SigV4 credentials cannot be signed over plaintext HTTP unless allowPlaintextCredentials is true";
         emit(
@@ -1050,7 +1251,7 @@ export class OpenShellRuntimeEngine {
             hostname,
             port,
             path: normalizedPath,
-            resolvedSlots: credRes.resolvedPathSlots,
+            resolvedSlots: allResolvedSecrets,
             responseCode: 403,
             firewallRuleName: policyName,
             firewallRuleType: "credential-binding",
@@ -1075,7 +1276,7 @@ export class OpenShellRuntimeEngine {
         workingHeaders.set("x-amz-content-sha256", sigv4IncomingContentSha);
       }
 
-      const awsCreds = await this.resolveAwsSigV4Credentials(ep);
+      const awsCreds = await this.resolveAwsSigV4Credentials(bestEndpoints);
       if (!awsCreds.ok) {
         if (awsCreds.endpointMismatch) {
           emit(
@@ -1102,7 +1303,7 @@ export class OpenShellRuntimeEngine {
             hostname,
             port,
             path: normalizedPath,
-            resolvedSlots: credRes.resolvedPathSlots,
+            resolvedSlots: allResolvedSecrets,
             responseCode: 403,
             firewallRuleName: policyName,
             firewallRuleType: "credential-binding",
@@ -1123,15 +1324,20 @@ export class OpenShellRuntimeEngine {
         };
       }
 
+      allResolvedSecrets.push(awsCreds.secretAccessKey);
+      if (awsCreds.sessionToken) {
+        allResolvedSecrets.push(awsCreds.sessionToken);
+      }
+
       try {
         const signed = await signAwsSigV4({
           method,
           url: workingUrl,
           headers: workingHeaders,
           bodyBytes,
-          mode: ep.credentialSigning.mode,
-          service: ep.credentialSigning.service,
-          region: ep.credentialSigning.region,
+          mode: credentialSigning.mode,
+          service: credentialSigning.service,
+          region: credentialSigning.region,
           accessKeyId: awsCreds.accessKeyId,
           secretAccessKey: awsCreds.secretAccessKey,
           sessionToken: awsCreds.sessionToken,
@@ -1153,7 +1359,7 @@ export class OpenShellRuntimeEngine {
             hostname,
             port,
             path: normalizedPath,
-            resolvedSlots: credRes.resolvedPathSlots,
+            resolvedSlots: allResolvedSecrets,
             responseCode: 403,
             firewallRuleName: policyName,
             firewallRuleType: "credential-binding",
@@ -1175,19 +1381,17 @@ export class OpenShellRuntimeEngine {
       }
     }
 
-    // 12. Request ID & W3C Trace Context propagation
-    let traceId: string | undefined;
-    if (ep.forwardRequestId) {
+    // 13. Request ID & W3C Trace Context propagation (set after signing; tracestate already stripped)
+    if (forwardRequestId) {
       workingHeaders.set("X-OpenShell-Request-ID", correlationId);
     }
-    if (ep.forwardTraceContext) {
+    if (forwardTraceContext) {
       traceId = generateHexBytes(16);
       const spanId = generateHexBytes(8);
       workingHeaders.set("traceparent", `00-${traceId}-${spanId}-01`);
-      workingHeaders.delete("tracestate");
     }
 
-    // 13. Upstream fetch with `{ redirect: "manual" }` (never auto-follow redirects)
+    // 14. Upstream fetch with `{ redirect: "manual" }` (never auto-follow redirects)
     const canHaveBody = method !== "GET" && method !== "HEAD";
     let upstreamBody: BodyInit | undefined;
     if (canHaveBody) {
@@ -1215,18 +1419,17 @@ export class OpenShellRuntimeEngine {
 
     let finalResponse = rawResponse;
 
-    // 14. Response-phase middlewares (SSE excluded via isTextLikeResponse; strictly bounded)
-    if (hasMiddlewares && isTextLikeResponse(finalResponse.headers.get("content-type"))) {
+    // 15. Response-phase middlewares (SSE streams pass through unbuffered; binary fails closed when required; text is strictly bounded)
+    if (hasMiddlewares) {
       const allFailOpen = matchingMiddlewares.every((mw) => mw.onError === "fail_open");
-      const declaredLen = parseDeclaredContentLength(finalResponse.headers);
+      const contentType = finalResponse.headers.get("content-type");
 
-      if (declaredLen !== null && declaredLen > this.maxInspectResponseBytes && allFailOpen) {
-        // Declared Content-Length exceeds inspection cap and all matching middlewares are fail_open:
-        // pass the streaming response through untouched without buffering.
-      } else {
-        const respRead = await readBoundedBodyBytes(finalResponse, this.maxInspectResponseBytes);
-        if (!respRead.ok) {
-          const msg = `Response from ${hostname}${normalizedPath} (${respRead.byteLength} bytes) exceeds middleware inspection limit (${this.maxInspectResponseBytes} bytes)`;
+      if (isSseResponse(contentType)) {
+        // Never buffer long-lived Server-Sent Events (SSE) streams such as LLM token streams.
+      } else if (!isInspectableTextResponse(contentType)) {
+        if (!allFailOpen) {
+          const reason = `response content-type '${contentType ?? "(none)"}' cannot be inspected by fail_closed middleware`;
+          await finalResponse.body?.cancel().catch(() => {});
           emit(
             createHttpActivityEvent({
               context: this.deviceContext,
@@ -1234,14 +1437,14 @@ export class OpenShellRuntimeEngine {
               statusId: 2,
               actionId: 2,
               dispositionId: 2,
-              message: msg,
-              statusDetail: "middleware_response_too_large",
+              message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${reason}`,
+              statusDetail: "middleware_uninspectable_response",
               method,
               scheme,
               hostname,
               port,
               path: normalizedPath,
-              resolvedSlots: credRes.resolvedPathSlots,
+              resolvedSlots: allResolvedSecrets,
               responseCode: 502,
               firewallRuleName: policyName,
               firewallRuleType: "middleware",
@@ -1255,7 +1458,7 @@ export class OpenShellRuntimeEngine {
             }),
           );
           return {
-            response: jsonErrorResponse(502, "middleware_response_too_large", msg),
+            response: jsonErrorResponse(502, "middleware_uninspectable_response", reason),
             allowed: false,
             policyName,
             matchedPolicies,
@@ -1263,68 +1466,114 @@ export class OpenShellRuntimeEngine {
             correlationId,
           };
         }
-
-        const respBodyText = textDecoder.decode(respRead.bytes);
-        const respMw = runMiddlewares(matchingMiddlewares, hostname, "response", {
-          headers: finalResponse.headers,
-          bodyText: respBodyText,
-        });
-
-        if (respMw.blocked) {
-          emit(
-            createHttpActivityEvent({
-              context: this.deviceContext,
-              severityId: 3,
-              statusId: 2,
-              actionId: 2,
-              dispositionId: 2,
-              message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${respMw.reason ?? "middleware_blocked"}`,
-              statusDetail: respMw.reason ?? "middleware_blocked",
-              method,
-              scheme,
-              hostname,
-              port,
-              path: normalizedPath,
-              resolvedSlots: credRes.resolvedPathSlots,
-              responseCode: respMw.status,
-              firewallRuleName: policyName,
-              firewallRuleType: "middleware",
-              generation: ir.generation,
-              policyHash: ir.policyHash,
+      } else {
+        const declaredLen = parseDeclaredContentLength(finalResponse.headers);
+        if (declaredLen !== null && declaredLen > this.maxInspectResponseBytes && allFailOpen) {
+          // Declared Content-Length exceeds inspection cap and all matching middlewares are fail_open:
+          // pass the streaming response through untouched without buffering.
+        } else {
+          const respRead = await readBoundedBodyBytes(finalResponse, this.maxInspectResponseBytes);
+          if (!respRead.ok) {
+            const msg = `Response from ${hostname}${normalizedPath} (${respRead.byteLength} bytes) exceeds middleware inspection limit (${this.maxInspectResponseBytes} bytes)`;
+            emit(
+              createHttpActivityEvent({
+                context: this.deviceContext,
+                severityId: 3,
+                statusId: 2,
+                actionId: 2,
+                dispositionId: 2,
+                message: msg,
+                statusDetail: "middleware_response_too_large",
+                method,
+                scheme,
+                hostname,
+                port,
+                path: normalizedPath,
+                resolvedSlots: allResolvedSecrets,
+                responseCode: 502,
+                firewallRuleName: policyName,
+                firewallRuleType: "middleware",
+                generation: ir.generation,
+                policyHash: ir.policyHash,
+                matchedPolicies,
+                httpEventKind: "middleware_invocation",
+                correlationUid: correlationId,
+                traceUid: traceId,
+                requestSequence: nextSeq(),
+              }),
+            );
+            return {
+              response: jsonErrorResponse(502, "middleware_response_too_large", msg),
+              allowed: false,
+              policyName,
               matchedPolicies,
-              httpEventKind: "middleware_invocation",
-              correlationUid: correlationId,
-              traceUid: traceId,
-              requestSequence: nextSeq(),
-            }),
-          );
-          return {
-            response: jsonErrorResponse(
-              respMw.status,
-              "middleware_blocked",
-              respMw.reason ?? "Response blocked by network middleware",
-            ),
-            allowed: false,
-            policyName,
-            matchedPolicies,
-            events,
-            correlationId,
-          };
-        }
+              events,
+              correlationId,
+            };
+          }
 
-        const outRespHeaders = new Headers(respMw.headers);
-        if (respMw.modified) {
-          outRespHeaders.delete("content-length");
+          const respBodyText = textDecoder.decode(respRead.bytes);
+          const respMw = runMiddlewares(matchingMiddlewares, hostname, "response", {
+            headers: finalResponse.headers,
+            bodyText: respBodyText,
+          });
+
+          if (respMw.blocked) {
+            emit(
+              createHttpActivityEvent({
+                context: this.deviceContext,
+                severityId: 3,
+                statusId: 2,
+                actionId: 2,
+                dispositionId: 2,
+                message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${respMw.reason ?? "middleware_blocked"}`,
+                statusDetail: respMw.reason ?? "middleware_blocked",
+                method,
+                scheme,
+                hostname,
+                port,
+                path: normalizedPath,
+                resolvedSlots: allResolvedSecrets,
+                responseCode: respMw.status,
+                firewallRuleName: policyName,
+                firewallRuleType: "middleware",
+                generation: ir.generation,
+                policyHash: ir.policyHash,
+                matchedPolicies,
+                httpEventKind: "middleware_invocation",
+                correlationUid: correlationId,
+                traceUid: traceId,
+                requestSequence: nextSeq(),
+              }),
+            );
+            return {
+              response: jsonErrorResponse(
+                respMw.status,
+                "middleware_blocked",
+                respMw.reason ?? "Response blocked by network middleware",
+              ),
+              allowed: false,
+              policyName,
+              matchedPolicies,
+              events,
+              correlationId,
+            };
+          }
+
+          const outRespHeaders = new Headers(respMw.headers);
+          if (respMw.modified) {
+            outRespHeaders.delete("content-length");
+          }
+          finalResponse = new Response(respMw.bodyText ?? respBodyText, {
+            status: finalResponse.status,
+            statusText: finalResponse.statusText,
+            headers: outRespHeaders,
+          });
         }
-        finalResponse = new Response(respMw.bodyText ?? respBodyText, {
-          status: finalResponse.status,
-          statusText: finalResponse.statusText,
-          headers: outRespHeaders,
-        });
       }
     }
 
-    // 15. Emit OCSF 4002 decision event (redacted path, zero secrets/query strings)
+    // 16. Emit OCSF 4002 decision event (redacted path, zero secrets/query strings)
     emit(
       createHttpActivityEvent({
         context: this.deviceContext,
@@ -1341,7 +1590,7 @@ export class OpenShellRuntimeEngine {
         hostname,
         port,
         path: normalizedPath,
-        resolvedSlots: credRes.resolvedPathSlots,
+        resolvedSlots: allResolvedSecrets,
         responseCode: finalResponse.status,
         firewallRuleName: policyName,
         firewallRuleType: "opa",
@@ -1372,8 +1621,14 @@ export class OpenShellRuntimeEngine {
   ): MatchedEndpointCandidate[] {
     const candidates: MatchedEndpointCandidate[] = [];
     const hostIsIp = isIpLiteral(hostname);
+    const dotCollapsedPath = normalizeDotSegmentsOnly(rawPathname);
 
     for (const ep of this.ir.endpoints) {
+      // Upstream OpenShell semantics: empty `binaries: []` matches NO binary (fail closed).
+      if (ep.binaries.length === 0) {
+        continue;
+      }
+
       if (!ep.ports.includes(port)) {
         continue;
       }
@@ -1396,7 +1651,7 @@ export class OpenShellRuntimeEngine {
 
       const norm = normalizeRequestPath(rawPathname, ep.allowEncodedSlash);
       if (!norm.ok) {
-        if (matchEndpointSelectorPath(ep.pathSelector, rawPathname)) {
+        if (matchEndpointSelectorPath(ep.pathSelector, dotCollapsedPath)) {
           candidates.push({ endpoint: ep, pathError: norm.reason });
         }
         continue;
@@ -1406,7 +1661,11 @@ export class OpenShellRuntimeEngine {
         continue;
       }
 
-      candidates.push({ endpoint: ep, normalizedPath: norm.path });
+      candidates.push({
+        endpoint: ep,
+        normalizedPath: norm.path,
+        encodedPath: norm.encodedPath,
+      });
     }
 
     candidates.sort((a, b) => {
@@ -1419,6 +1678,70 @@ export class OpenShellRuntimeEngine {
     });
 
     return candidates;
+  }
+
+  private evaluateMatchedEndpointsL7(
+    endpoints: readonly EndpointIr[],
+    method: string,
+    normalizedPath: string,
+    searchParams: URLSearchParams,
+    headers: Headers,
+    bodyText: string,
+  ): { allowed: boolean; enforceBlock: boolean; reason: string } | null {
+    let anyL7 = false;
+    let anyAllowed = false;
+    let explicitDeny: { reason: string; enforceBlock: boolean } | null = null;
+    let firstDenial: { reason: string; enforceBlock: boolean } | null = null;
+
+    for (const candidateEp of endpoints) {
+      const decision = this.evaluateEndpointL7(
+        candidateEp,
+        method,
+        normalizedPath,
+        searchParams,
+        headers,
+        bodyText,
+      );
+      if (decision === null) {
+        anyAllowed = true;
+        continue;
+      }
+      anyL7 = true;
+      const enforceBlock = candidateEp.enforcement === "enforce";
+      if (!decision.allowed) {
+        if (decision.deniedByRule) {
+          if (!explicitDeny || (enforceBlock && !explicitDeny.enforceBlock)) {
+            explicitDeny = { reason: decision.reason, enforceBlock };
+          }
+        } else if (!firstDenial || (enforceBlock && !firstDenial.enforceBlock)) {
+          firstDenial = { reason: decision.reason, enforceBlock };
+        }
+      } else {
+        anyAllowed = true;
+      }
+    }
+
+    if (explicitDeny) {
+      return {
+        allowed: false,
+        enforceBlock: explicitDeny.enforceBlock,
+        reason: explicitDeny.reason,
+      };
+    }
+
+    if (!anyL7 || anyAllowed) {
+      return null;
+    }
+
+    if (firstDenial) {
+      return {
+        allowed: false,
+        enforceBlock: firstDenial.enforceBlock,
+        reason: firstDenial.reason,
+      };
+    }
+
+    return null;
   }
 
   private evaluateEndpointL7(
@@ -1438,114 +1761,76 @@ export class OpenShellRuntimeEngine {
         return evaluateMcp(ep, method, headers, bodyText);
       case "json-rpc":
         return evaluateJsonRpc(ep, bodyText);
-      case "sql": {
-        const cmd = headers.get("x-openshell-sql-command") ?? bodyText;
-        return evaluateSql(ep, cmd);
-      }
       case "http-l4":
         return null;
     }
   }
 
-  private findFederatedFetcher(ep: EndpointIr): {
+  private findFederatedFetcher(endpoints: readonly EndpointIr[]): {
     binding: string;
     fetcher: FederatedFetcher;
     credentials: BoundCredentialIr[];
   } | null {
-    const boundProvider = ep.credentialBindingProvider;
-    if (boundProvider) {
-      const direct = this.federatedFetchers[boundProvider];
-      if (direct) {
-        return {
-          binding: boundProvider,
-          fetcher: direct,
-          credentials: this.ir.credentials.filter((c) => c.providerId === boundProvider),
-        };
-      }
-      const fedEntry = this.ir.federatedCredentials.find(
-        (f) => f.sourceProviderId === boundProvider,
-      );
-      if (fedEntry && this.federatedFetchers[fedEntry.binding]) {
-        return {
-          binding: fedEntry.binding,
-          fetcher: this.federatedFetchers[fedEntry.binding]!,
-          credentials: this.ir.credentials.filter((c) => c.providerId === boundProvider),
-        };
+    if (this.ir.federatedCredentials.length === 0) {
+      return null;
+    }
+
+    const declaredBindings = new Set(this.ir.federatedCredentials.map((f) => f.binding));
+
+    for (const ep of endpoints) {
+      const boundProvider = ep.credentialBindingProvider;
+      if (boundProvider) {
+        const fedEntry = this.ir.federatedCredentials.find(
+          (f) => f.sourceProviderId === boundProvider,
+        );
+        if (fedEntry && this.federatedFetchers[fedEntry.binding]) {
+          return {
+            binding: fedEntry.binding,
+            fetcher: this.federatedFetchers[fedEntry.binding]!,
+            credentials: this.ir.credentials.filter((c) => c.providerId === boundProvider),
+          };
+        }
       }
     }
 
     const authorizedFedCreds = this.ir.credentials.filter(
       (c) =>
-        (c.federatedBinding !== undefined || c.federatedProvider !== undefined) &&
-        isCredentialAuthorizedForEndpoint(c, ep),
+        c.federatedBinding !== undefined &&
+        declaredBindings.has(c.federatedBinding) &&
+        endpoints.some((ep) => isCredentialAuthorizedForEndpoint(c, ep)),
     );
 
     for (const cred of authorizedFedCreds) {
-      const keys = [
-        cred.federatedBinding,
-        cred.cloudflareSecretName,
-        cred.providerId,
-        cred.federatedProvider,
-      ];
-      for (const key of keys) {
-        if (key && this.federatedFetchers[key]) {
-          return {
-            binding: key,
-            fetcher: this.federatedFetchers[key]!,
-            credentials: authorizedFedCreds,
-          };
-        }
+      const binding = cred.federatedBinding;
+      if (binding && this.federatedFetchers[binding]) {
+        return {
+          binding,
+          fetcher: this.federatedFetchers[binding]!,
+          credentials: authorizedFedCreds,
+        };
       }
     }
 
     return null;
   }
 
-  private stripFederatedPlaceholderHeaders(
-    headers: Headers,
-    credentials: readonly BoundCredentialIr[],
-  ): void {
-    const placeholders = new Set<string>();
-    for (const cred of credentials) {
-      if (cred.placeholder) {
-        placeholders.add(cred.placeholder);
-      }
-      if (cred.aliasPlaceholder) {
-        placeholders.add(cred.aliasPlaceholder);
-      }
-    }
-    if (placeholders.size === 0) {
-      return;
-    }
-
-    const toDelete: string[] = [];
-    headers.forEach((value, name) => {
-      for (const ph of placeholders) {
-        if (value.includes(ph)) {
-          toDelete.push(name);
-          break;
-        }
-      }
-    });
-    for (const name of toDelete) {
-      headers.delete(name);
-    }
-  }
-
   private async resolveAwsSigV4Credentials(
-    ep: EndpointIr,
+    endpoints: readonly EndpointIr[],
   ): Promise<
     | { ok: true; accessKeyId: string; secretAccessKey: string; sessionToken?: string }
     | { ok: false; errorCode: string; message: string; endpointMismatch?: boolean }
   > {
+    const isAuth = (c: BoundCredentialIr): boolean =>
+      endpoints.some((ep) => isCredentialAuthorizedForEndpoint(c, ep));
+
     const accessCred = this.ir.credentials.find(
-      (c) => c.envVar === "AWS_ACCESS_KEY_ID" && isCredentialAuthorizedForEndpoint(c, ep),
+      (c) => c.envVar === "AWS_ACCESS_KEY_ID" && isAuth(c),
     );
     const secretCred = this.ir.credentials.find(
-      (c) => c.envVar === "AWS_SECRET_ACCESS_KEY" && isCredentialAuthorizedForEndpoint(c, ep),
+      (c) => c.envVar === "AWS_SECRET_ACCESS_KEY" && isAuth(c),
     );
     const sessionCred = this.ir.credentials.find(
-      (c) => c.envVar === "AWS_SESSION_TOKEN" && isCredentialAuthorizedForEndpoint(c, ep),
+      (c) => c.envVar === "AWS_SESSION_TOKEN" && isAuth(c),
     );
 
     if (!accessCred || !secretCred) {

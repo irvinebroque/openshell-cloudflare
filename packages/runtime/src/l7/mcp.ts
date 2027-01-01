@@ -14,7 +14,7 @@ const DEFAULT_MCP_VERSIONS: readonly McpProtocolVersion[] = ["2025-11-25"];
 const MAX_MCP_LEGACY_BATCH_MESSAGES = 64;
 const MAX_STRICT_TOOL_NAME_LENGTH = 128;
 
-const KNOWN_MCP_METHODS = new Set<string>([
+const KNOWN_MCP_METHODS_BASE = new Set<string>([
   "initialize",
   "notifications/initialized",
   "notifications/cancelled",
@@ -33,11 +33,24 @@ const KNOWN_MCP_METHODS = new Set<string>([
   "completion/complete",
   "logging/setLevel",
   "roots/list",
+]);
+
+const KNOWN_MCP_TASK_METHODS = new Set<string>([
   "tasks/get",
   "tasks/list",
   "tasks/cancel",
   "tasks/result",
 ]);
+
+function isKnownMcpMethodForVersion(method: string, version: string): boolean {
+  if (KNOWN_MCP_METHODS_BASE.has(method)) {
+    return true;
+  }
+  if (version === "2025-11-25" || version === "2026-07-28") {
+    return KNOWN_MCP_TASK_METHODS.has(method);
+  }
+  return false;
+}
 
 const textEncoder = new TextEncoder();
 
@@ -95,7 +108,7 @@ function matchParamValue(matcher: unknown, value: unknown): boolean {
   }
   const valueObj = value as Record<string, unknown>;
   for (const [k, subMatcher] of Object.entries(matcherObj)) {
-    if (!(k in valueObj)) {
+    if (!Object.hasOwn(valueObj, k)) {
       return false;
     }
     if (!matchParamValue(subMatcher, valueObj[k])) {
@@ -122,7 +135,8 @@ function matchMcpRule(
   params: Record<string, unknown> | undefined,
 ): boolean {
   const hasToolMatcher =
-    matcher.tool !== undefined || (matcher.params !== undefined && "name" in matcher.params);
+    matcher.tool !== undefined ||
+    (matcher.params !== undefined && Object.hasOwn(matcher.params, "name"));
 
   if (matcher.method && matcher.method.length > 0) {
     if (!matchMcpMethodPattern(matcher.method, method)) {
@@ -138,7 +152,7 @@ function matchMcpRule(
   }
 
   if (matcher.tool !== undefined) {
-    const toolName = params?.name;
+    const toolName = params && Object.hasOwn(params, "name") ? params.name : undefined;
     if (typeof toolName !== "string") {
       return false;
     }
@@ -152,7 +166,7 @@ function matchMcpRule(
       return false;
     }
     for (const [key, pMatcher] of Object.entries(matcher.params)) {
-      if (!(key in params)) {
+      if (!Object.hasOwn(params, key)) {
         return false;
       }
       if (!matchParamValue(pMatcher, params[key])) {
@@ -167,11 +181,11 @@ function matchMcpRule(
 /**
  * Evaluate OpenShell MCP L7 rules directly from `EndpointIr`:
  * - Validates `MCP-Protocol-Version` against `endpoint.mcp.versions`
- * - Enforces HTTP POST-only for `2026-07-28`
+ * - Enforces HTTP POST-only and header/body consistency for `2026-07-28`
  * - Enforces `endpoint.mcp.maxBodyBytes`
  * - Handles `2025-03-26` JSON-RPC batches (`<= 64`) while rejecting batches on newer versions
  * - Enforces `strictToolNames` (`^[A-Za-z0-9_.-]{1,128}$`)
- * - Supports `allowAllKnownMcpMethods` without bypassing explicit `tools/call` rules
+ * - Supports version-scoped `allowAllKnownMcpMethods` without bypassing explicit `tools/call` rules
  * - Evaluates `method`, `tool`, and `params` allow & deny rules
  */
 export function evaluateMcp(
@@ -282,7 +296,7 @@ export function evaluateMcp(
     (r) =>
       r.method === "tools/call" ||
       r.tool !== undefined ||
-      (r.params !== undefined && "name" in r.params),
+      (r.params !== undefined && Object.hasOwn(r.params, "name")),
   );
 
   for (const rawMsg of messages) {
@@ -314,7 +328,7 @@ export function evaluateMcp(
         : undefined;
 
     if (method === "tools/call") {
-      const toolName = params?.name;
+      const toolName = params && Object.hasOwn(params, "name") ? params.name : undefined;
       if (typeof toolName !== "string" || toolName.length === 0) {
         return {
           allowed: false,
@@ -329,6 +343,50 @@ export function evaluateMcp(
           deniedByRule: false,
           auditOnly,
           reason: `MCP tool name '${toolName}' violates strictToolNames pattern`,
+        };
+      }
+    }
+
+    if (versionHeader === "2026-07-28") {
+      const mcpMethodHeader = headers.get("mcp-method")?.trim();
+      if (!mcpMethodHeader || mcpMethodHeader !== method) {
+        return {
+          allowed: false,
+          deniedByRule: false,
+          auditOnly,
+          reason: `MCP 2026-07-28 Mcp-Method header '${mcpMethodHeader ?? ""}' does not match JSON-RPC method '${method}'`,
+        };
+      }
+      if (method === "tools/call") {
+        const toolName = params && Object.hasOwn(params, "name") ? params.name : undefined;
+        const mcpNameHeader = headers.get("mcp-name")?.trim();
+        if (!mcpNameHeader || mcpNameHeader !== toolName) {
+          return {
+            allowed: false,
+            deniedByRule: false,
+            auditOnly,
+            reason: `MCP 2026-07-28 Mcp-Name header '${mcpNameHeader ?? ""}' does not match tools/call params.name`,
+          };
+        }
+      }
+      const rawMeta = params && Object.hasOwn(params, "_meta") ? params["_meta"] : undefined;
+      const meta =
+        rawMeta !== undefined &&
+        rawMeta !== null &&
+        typeof rawMeta === "object" &&
+        !Array.isArray(rawMeta)
+          ? (rawMeta as Record<string, unknown>)
+          : undefined;
+      const metaVersion =
+        meta && Object.hasOwn(meta, "io.modelcontextprotocol/protocolVersion")
+          ? meta["io.modelcontextprotocol/protocolVersion"]
+          : undefined;
+      if (metaVersion !== undefined && metaVersion !== "2026-07-28") {
+        return {
+          allowed: false,
+          deniedByRule: false,
+          auditOnly,
+          reason: "MCP 2026-07-28 params._meta protocolVersion mismatch",
         };
       }
     }
@@ -350,7 +408,7 @@ export function evaluateMcp(
     if (
       !msgAllowed &&
       allowAllKnown &&
-      KNOWN_MCP_METHODS.has(method) &&
+      isKnownMcpMethodForVersion(method, versionHeader) &&
       !(method === "tools/call" && hasExplicitToolsCallRules)
     ) {
       msgAllowed = true;

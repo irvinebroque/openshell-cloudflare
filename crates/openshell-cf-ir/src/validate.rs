@@ -214,7 +214,8 @@ pub fn is_always_blocked_ssrf_ip_or_cidr(raw: &str) -> bool {
 }
 
 /// Returns `true` if `raw` is a private RFC1918 / ULA / CGNAT IP or CIDR
-/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`).
+/// (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7`,
+/// and IPv4-mapped IPv6 equivalents).
 #[must_use]
 pub fn is_private_ip_or_cidr(raw: &str) -> bool {
     let Some(parsed) = parse_ip_or_cidr(raw) else {
@@ -233,21 +234,47 @@ pub fn is_private_ip_or_cidr(raw: &str) -> bool {
                 .any(|&(p_addr, p_prefix)| v4_ranges_overlap(addr, prefix, p_addr, p_prefix))
         }
         IpOrCidr::V6 { addr, prefix } => {
-            let ula = (u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7u8);
-            v6_ranges_overlap(addr, prefix, ula.0, ula.1)
+            let private_v6 = [
+                (u128::from(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7u8),
+                // IPv4-mapped RFC1918 & CGNAT ranges:
+                (
+                    u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x0a00, 0)),
+                    104u8,
+                ),
+                (
+                    u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xac10, 0)),
+                    108u8,
+                ),
+                (
+                    u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0xc0a8, 0)),
+                    112u8,
+                ),
+                (
+                    u128::from(Ipv6Addr::new(0, 0, 0, 0, 0, 0xffff, 0x6440, 0)),
+                    106u8,
+                ),
+            ];
+            private_v6
+                .iter()
+                .any(|&(p_addr, p_prefix)| v6_ranges_overlap(addr, prefix, p_addr, p_prefix))
         }
     }
 }
 
 /// Validate `OpenShell` DNS hostname wildcard rules:
-/// - At least 3 non-empty labels (rejects `*.com`, `api*.com`, `example.*`, `*`, `**`).
+/// - Only valid DNS hostname characters (ASCII alphanumeric, `-`, `_`, `.`, and `*`).
+/// - At least 3 non-empty labels for wildcards (rejects `*.com`, `api*.com`, `example.*`, `*`, `**`).
 /// - `**` is allowed ONLY as the entire first label (`**.example.com`).
 /// - `*` may appear within the first label (`*.example.com`, `*-api.example.com`)
 ///   or as an entire middle label (`api.*.example.com`), never partially inside a
 ///   non-first label, and never in the final TLD label.
 pub fn validate_host_wildcard(host: &str) -> Result<(), String> {
     let trimmed = host.trim();
-    if trimmed.contains('/') || trimmed.contains(':') || trimmed.contains(char::is_whitespace) {
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'*'))
+    {
         return Err(format!("invalid host '{trimmed}'"));
     }
 
@@ -291,11 +318,11 @@ pub fn validate_host_wildcard(host: &str) -> Result<(), String> {
 }
 
 /// Simple DNS host pattern matcher used for middleware `tls: skip` conflict
-/// detection (`.`-delimited, case-insensitive).
+/// detection (`.`-delimited, case-insensitive, trailing-dot normalized).
 #[must_use]
 pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
-    let pat = pattern.trim().to_ascii_lowercase();
-    let target = host.trim().to_ascii_lowercase();
+    let pat = pattern.trim().trim_end_matches('.').to_ascii_lowercase();
+    let target = host.trim().trim_end_matches('.').to_ascii_lowercase();
     if pat == "*" || pat == "**" || pat == target {
         return true;
     }
@@ -459,6 +486,8 @@ pub fn validate_policy(doc: &PolicyDocument) -> Vec<PolicyViolation> {
             }
         }
     }
+
+    validate_cross_endpoint_consistency(&doc.network_policies, &mut violations);
 
     // 4. Network middlewares validation
     if doc.network_middlewares.len() > MAX_MIDDLEWARE_CONFIGS {
@@ -793,12 +822,25 @@ pub fn validate_endpoint(
             || !access.is_empty()
             || !ep.rules.is_empty()
             || !ep.deny_rules.is_empty()
+            || !ep.path.is_empty()
+            || !enforcement.is_empty()
+            || !ep.credential_signing.trim().is_empty()
+            || ep.request_body_credential_rewrite
+            || ep.websocket_credential_rewrite
+            || ep.allow_encoded_slash
+            || ep.forward_request_id
+            || ep.forward_trace_context
+            || !ep.persisted_queries.is_empty()
+            || !ep.graphql_persisted_queries.is_empty()
+            || ep.graphql_max_body_bytes > 0
+            || ep.json_rpc.is_some()
+            || ep.mcp.is_some()
             || ep.allow_plaintext_credentials)
     {
         violations.push(PolicyViolation::new(
             "tls_skip_restriction",
             ep_path,
-            "endpoints with 'tls: skip' disable TLS termination and cannot configure L7 protocols, access, rules, deny_rules, or allow_plaintext_credentials",
+            "endpoints with 'tls: skip' disable TLS termination and cannot configure L7 protocols, rules, credential signing/rewrite, or HTTP inspection options",
         ));
     }
 
@@ -960,6 +1002,12 @@ fn validate_graphql_matchers(
         ));
     }
 
+    let deny_requires_fields = ep.deny_rules.iter().any(|d| !d.fields.is_empty());
+    let deny_requires_op_name = ep
+        .deny_rules
+        .iter()
+        .any(|d| !d.operation_name.trim().is_empty());
+
     for (key, op) in &ep.graphql_persisted_queries {
         if !matches!(
             op.operation_type.as_str(),
@@ -971,6 +1019,24 @@ fn validate_graphql_matchers(
                 format!(
                     "persisted query '{key}' operation_type '{}' must be 'query', 'mutation', or 'subscription'",
                     op.operation_type
+                ),
+            ));
+        }
+        if deny_requires_fields && op.fields.is_empty() {
+            violations.push(PolicyViolation::new(
+                "graphql_persisted_missing_fields",
+                format!("{ep_path}.graphql_persisted_queries.{key}.fields"),
+                format!(
+                    "persisted query '{key}' must declare non-empty 'fields' because endpoint deny_rules filter by fields"
+                ),
+            ));
+        }
+        if deny_requires_op_name && op.operation_name.trim().is_empty() {
+            violations.push(PolicyViolation::new(
+                "graphql_persisted_missing_operation_name",
+                format!("{ep_path}.graphql_persisted_queries.{key}.operation_name"),
+                format!(
+                    "persisted query '{key}' must declare 'operation_name' because endpoint deny_rules filter by operation_name"
                 ),
             ));
         }
@@ -1060,6 +1126,12 @@ fn validate_mcp_matchers(
                 format!("{rp}.method"),
                 "bare '*' method wildcard is forbidden on MCP endpoints",
             ));
+        } else if method.contains('*') && !method.starts_with("tools/") {
+            violations.push(PolicyViolation::new(
+                "mcp_invalid_method_glob",
+                format!("{rp}.method"),
+                format!("MCP method wildcard '{method}' is only supported under 'tools/*'"),
+            ));
         }
         if has_tool && method != "tools/call" && !(method.is_empty() && allow_all_known) {
             violations.push(PolicyViolation::new(
@@ -1094,6 +1166,12 @@ fn validate_mcp_matchers(
                 "mcp_wildcard_method_forbidden",
                 format!("{rp}.method"),
                 "bare '*' method wildcard is forbidden on MCP endpoints",
+            ));
+        } else if method.contains('*') && !method.starts_with("tools/") {
+            violations.push(PolicyViolation::new(
+                "mcp_invalid_method_glob",
+                format!("{rp}.method"),
+                format!("MCP deny method wildcard '{method}' is only supported under 'tools/*'"),
             ));
         }
         if has_tool && method != "tools/call" && !(method.is_empty() && allow_all_known) {
@@ -1172,6 +1250,267 @@ fn validate_sql_matchers(
     }
 }
 
+/// Validate cross-endpoint consistency across a set of `network_policies`:
+/// - Identical host+port+path selectors must agree on transport, enforcement,
+///   protocol, `allowed_ips`, and credential handling settings.
+/// - Strictly narrower selectors (more specific host or path covered by a
+///   broader selector on overlapping ports) cannot weaken `enforcement: enforce`
+///   to `audit`, weaken TLS termination to `tls: skip`, or strip L7 inspection
+///   down to raw HTTP-L4.
+pub fn validate_cross_endpoint_consistency(
+    network_policies: &BTreeMap<String, openshell_policy_schema::NetworkPolicyRule>,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    struct IndexedEndpoint<'a> {
+        path_label: String,
+        host: String,
+        path: String,
+        ports: Vec<u16>,
+        score: i64,
+        ep: &'a NetworkEndpoint,
+    }
+
+    let mut all: Vec<IndexedEndpoint<'_>> = Vec::new();
+    for (key, rule) in network_policies {
+        for (ep_idx, ep) in rule.endpoints.iter().enumerate() {
+            let ports = ep.effective_ports();
+            if ports.is_empty() {
+                continue;
+            }
+            let host = ep.host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let raw_path = ep.path.trim();
+            let norm_path = if raw_path.is_empty() || raw_path == "**" {
+                "/**".to_owned()
+            } else {
+                raw_path.to_owned()
+            };
+            let host_opt = (!host.is_empty()).then_some(host.as_str());
+            let score = crate::plan::compute_specificity_score(host_opt, &norm_path);
+            all.push(IndexedEndpoint {
+                path_label: format!("network_policies.{key}.endpoints[{ep_idx}]"),
+                host,
+                path: norm_path,
+                ports,
+                score,
+                ep,
+            });
+        }
+    }
+
+    for i in 0..all.len() {
+        for j in (i + 1)..all.len() {
+            let a = &all[i];
+            let b = &all[j];
+            if !a.ports.iter().any(|p| b.ports.contains(p)) {
+                continue;
+            }
+
+            if a.host == b.host && a.path == b.path {
+                check_equal_selector_conflicts(a.ep, &a.path_label, b.ep, &b.path_label, violations);
+                continue;
+            }
+
+            if !a.host.is_empty() && !b.host.is_empty() {
+                if a.score < b.score
+                    && host_selector_covers(&a.host, &b.host)
+                    && path_selector_covers(&a.path, &b.path)
+                {
+                    check_narrower_does_not_weaken(
+                        a.ep,
+                        &a.path_label,
+                        b.ep,
+                        &b.path_label,
+                        violations,
+                    );
+                } else if b.score < a.score
+                    && host_selector_covers(&b.host, &a.host)
+                    && path_selector_covers(&b.path, &a.path)
+                {
+                    check_narrower_does_not_weaken(
+                        b.ep,
+                        &b.path_label,
+                        a.ep,
+                        &a.path_label,
+                        violations,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn canonical_allowed_ips(ep: &NetworkEndpoint) -> BTreeSet<String> {
+    ep.allowed_ips
+        .iter()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .collect()
+}
+
+fn effective_enforcement(ep: &NetworkEndpoint) -> &str {
+    match ep.enforcement.trim() {
+        "enforce" => "enforce",
+        _ => "audit",
+    }
+}
+
+fn check_equal_selector_conflicts(
+    a: &NetworkEndpoint,
+    a_path: &str,
+    b: &NetworkEndpoint,
+    b_path: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if a.tls.trim() != b.tls.trim() {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_tls",
+            b_path,
+            format!("endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'tls' setting"),
+        ));
+    }
+    if canonical_allowed_ips(a) != canonical_allowed_ips(b) {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_allowed_ips",
+            b_path,
+            format!("endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'allowed_ips'"),
+        ));
+    }
+    if a.protocol.trim() != b.protocol.trim() {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_protocol",
+            b_path,
+            format!("endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'protocol'"),
+        ));
+    }
+    if effective_enforcement(a) != effective_enforcement(b) {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_enforcement",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'enforcement' ({} vs {})",
+                effective_enforcement(b),
+                effective_enforcement(a)
+            ),
+        ));
+    }
+    if (
+        a.credential_signing.trim(),
+        a.signing_service.trim(),
+        a.signing_region.trim(),
+    ) != (
+        b.credential_signing.trim(),
+        b.signing_service.trim(),
+        b.signing_region.trim(),
+    ) {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_credential_signing",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on credential signing settings"
+            ),
+        ));
+    }
+    if a.request_body_credential_rewrite != b.request_body_credential_rewrite {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_body_rewrite",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'request_body_credential_rewrite'"
+            ),
+        ));
+    }
+    if a.allow_encoded_slash != b.allow_encoded_slash {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_encoded_slash",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'allow_encoded_slash'"
+            ),
+        ));
+    }
+    if a.allow_plaintext_credentials != b.allow_plaintext_credentials {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_plaintext_credentials",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'allow_plaintext_credentials'"
+            ),
+        ));
+    }
+    if a.allow_uninspected_credentials != b.allow_uninspected_credentials {
+        violations.push(PolicyViolation::new(
+            "endpoint_conflict_uninspected_credentials",
+            b_path,
+            format!(
+                "endpoint '{b_path}' conflicts with equally specific '{a_path}' on 'allow_uninspected_credentials'"
+            ),
+        ));
+    }
+}
+
+fn check_narrower_does_not_weaken(
+    broader: &NetworkEndpoint,
+    broader_path: &str,
+    narrower: &NetworkEndpoint,
+    narrower_path: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if effective_enforcement(broader) == "enforce" && effective_enforcement(narrower) != "enforce" {
+        violations.push(PolicyViolation::new(
+            "narrower_weakens_enforcement",
+            narrower_path,
+            format!(
+                "narrower endpoint '{narrower_path}' cannot weaken enforcement from 'enforce' to 'audit' under broader endpoint '{broader_path}'"
+            ),
+        ));
+    }
+    if broader.tls.trim() != "skip" && narrower.tls.trim() == "skip" {
+        violations.push(PolicyViolation::new(
+            "narrower_weakens_tls",
+            narrower_path,
+            format!(
+                "narrower endpoint '{narrower_path}' cannot set 'tls: skip' under TLS-terminating broader endpoint '{broader_path}'"
+            ),
+        ));
+    }
+    if !broader.protocol.trim().is_empty()
+        && effective_enforcement(broader) == "enforce"
+        && narrower.protocol.trim().is_empty()
+    {
+        violations.push(PolicyViolation::new(
+            "narrower_weakens_protocol",
+            narrower_path,
+            format!(
+                "narrower endpoint '{narrower_path}' cannot drop L7 protocol '{}' down to uninspected HTTP-L4 under broader endpoint '{broader_path}'",
+                broader.protocol.trim()
+            ),
+        ));
+    }
+}
+
+fn host_selector_covers(broader: &str, narrower: &str) -> bool {
+    if broader == narrower {
+        return true;
+    }
+    if let Some(suffix) = broader.strip_prefix("**.") {
+        let dot_suffix = format!(".{suffix}");
+        return narrower.ends_with(&dot_suffix) && narrower.len() > dot_suffix.len();
+    }
+    if !narrower.contains('*') {
+        return host_pattern_matches(broader, narrower);
+    }
+    false
+}
+
+fn path_selector_covers(broader: &str, narrower: &str) -> bool {
+    if broader == narrower || broader == "/**" {
+        return true;
+    }
+    if let Some(prefix) = broader.strip_suffix("/**") {
+        return narrower == prefix || narrower.starts_with(&format!("{prefix}/"));
+    }
+    false
+}
+
 /// Validate that a candidate policy does not modify startup-immutable sections
 /// (`filesystem_policy`, `landlock`, `process`) compared to the active policy.
 #[must_use]
@@ -1228,8 +1567,15 @@ fn canonical_fs(doc: &PolicyDocument) -> (bool, BTreeSet<String>, BTreeSet<Strin
 }
 
 fn canonical_process(doc: &PolicyDocument) -> (String, String) {
-    match &doc.process {
-        Some(p) => (p.run_as_user.clone(), p.run_as_group.clone()),
-        None => (String::new(), String::new()),
-    }
+    let user = doc
+        .process
+        .as_ref()
+        .filter(|p| !p.run_as_user.is_empty())
+        .map_or_else(|| "sandbox".to_owned(), |p| p.run_as_user.clone());
+    let group = doc
+        .process
+        .as_ref()
+        .filter(|p| !p.run_as_group.is_empty())
+        .map_or_else(|| "sandbox".to_owned(), |p| p.run_as_group.clone());
+    (user, group)
 }

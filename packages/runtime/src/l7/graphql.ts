@@ -372,6 +372,11 @@ export function parseGraphqlOperations(query: string): ParsedGraphqlOperation[] 
         }
         skipDirectives();
         const selection = parseSelectionSet();
+        if (fragments.has(fragNameTok.value)) {
+          throw new GraphqlParseError(
+            `Duplicate fragment definition '${fragNameTok.value}' in GraphQL document`,
+          );
+        }
         fragments.set(fragNameTok.value, selection);
         continue;
       }
@@ -380,21 +385,46 @@ export function parseGraphqlOperations(query: string): ParsedGraphqlOperation[] 
     throw new GraphqlParseError(`Unexpected top-level token '${tok.value}' in GraphQL document`);
   }
 
-  function resolveFields(sel: RawSelectionSet, visited: Set<string>): string[] {
-    const out: string[] = [...sel.fields];
+  const seenOpNames = new Set<string>();
+  for (const op of rawOps) {
+    if (op.operationName !== undefined) {
+      if (seenOpNames.has(op.operationName)) {
+        throw new GraphqlParseError(
+          `Duplicate operation name '${op.operationName}' in GraphQL document`,
+        );
+      }
+      seenOpNames.add(op.operationName);
+    }
+  }
+
+  const resolvedFragmentCache = new Map<string, string[]>();
+
+  function resolveFields(sel: RawSelectionSet, visiting: Set<string>): string[] {
+    const outSet = new Set<string>(sel.fields);
     for (const fragName of sel.fragmentSpreads) {
-      if (visited.has(fragName)) {
+      if (visiting.has(fragName)) {
         throw new GraphqlParseError(`Cyclic fragment spread '...${fragName}' in GraphQL document`);
+      }
+      const cached = resolvedFragmentCache.get(fragName);
+      if (cached !== undefined) {
+        for (const f of cached) {
+          outSet.add(f);
+        }
+        continue;
       }
       const frag = fragments.get(fragName);
       if (!frag) {
         throw new GraphqlParseError(`Unknown fragment spread '...${fragName}' in GraphQL document`);
       }
-      const nextVisited = new Set(visited);
-      nextVisited.add(fragName);
-      out.push(...resolveFields(frag, nextVisited));
+      visiting.add(fragName);
+      const fragFields = resolveFields(frag, visiting);
+      visiting.delete(fragName);
+      resolvedFragmentCache.set(fragName, fragFields);
+      for (const f of fragFields) {
+        outSet.add(f);
+      }
     }
-    return out;
+    return [...outSet];
   }
 
   return rawOps.map((op) => {
@@ -549,10 +579,24 @@ export function evaluateGraphql(endpoint: EndpointIr, bodyText: string): L7Decis
         ? (extensions.persistedQuery as Record<string, unknown>)
         : undefined;
 
+    const hasPersistedQueryField =
+      persistedQuery !== undefined ||
+      Object.hasOwn(payload, "id") ||
+      Object.hasOwn(payload, "documentId");
+
     const persistedId =
       (typeof persistedQuery?.sha256Hash === "string" ? persistedQuery.sha256Hash : undefined) ??
       (typeof payload.id === "string" ? payload.id : undefined) ??
       (typeof payload.documentId === "string" ? payload.documentId : undefined);
+
+    if (rawQuery.trim().length > 0 && (persistedId !== undefined || hasPersistedQueryField)) {
+      return {
+        allowed: false,
+        deniedByRule: false,
+        auditOnly,
+        reason: "graphql request cannot combine inline query with persisted query identifier",
+      };
+    }
 
     if (rawQuery.trim().length === 0) {
       if (!persistedId) {
@@ -571,7 +615,8 @@ export function evaluateGraphql(endpoint: EndpointIr, bodyText: string): L7Decis
           reason: "graphql persisted queries are denied",
         };
       }
-      const registered = endpoint.graphql.persistedRegistry[persistedId];
+      const registry = endpoint.graphql.persistedRegistry;
+      const registered = Object.hasOwn(registry, persistedId) ? registry[persistedId] : undefined;
       if (!registered) {
         return {
           allowed: false,

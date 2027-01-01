@@ -92,8 +92,11 @@ mod tests {
             FederatedProviderKind::Aws
         );
 
-        // Deterministic policy hash
-        assert_eq!(ir.policy_hash, fed_ir.policy_hash);
+        // Deterministic policy hash for identical inputs, distinct when federated/credential bindings differ
+        let ir_repeat = compile_policy_yaml(SRE_POLICY, &[AWS_PROVIDER], &CompileOptions::default())
+            .expect("repeat compilation should succeed");
+        assert_eq!(ir.policy_hash, ir_repeat.policy_hash);
+        assert_ne!(ir.policy_hash, fed_ir.policy_hash);
     }
 
     #[test]
@@ -449,5 +452,263 @@ credentials:
         let roundtrip: PolicyIR = serde_json::from_value(json_val).expect("deserialize IR");
         assert_eq!(roundtrip.policy_hash, ir.policy_hash);
         assert_eq!(roundtrip.endpoints.len(), ir.endpoints.len());
+    }
+
+    #[test]
+    fn marks_dns_allowed_ips_unsupported_and_excludes_from_ir() {
+        let yaml = r#"
+version: 1
+network_policies:
+  pinned:
+    endpoints:
+      - host: api.pinned.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+        allowed_ips: ["8.8.8.0/24"]
+    binaries:
+      - path: "/**"
+"#;
+        let strict_ir =
+            compile_policy_yaml(yaml, &[], &CompileOptions::default()).expect("compile strict");
+        assert!(!strict_ir.compatibility.compatible);
+        assert_eq!(strict_ir.endpoints.len(), 0);
+        assert!(strict_ir.compatibility.findings.iter().any(|f| {
+            f.id == "dns-allowed-ips-unsupported-pinned-0"
+                && f.tier == CompatibilityTier::Unsupported
+        }));
+
+        let be_ir = compile_policy_yaml(
+            yaml,
+            &[],
+            &CompileOptions {
+                mode: TranslationMode::BestEffort,
+                ..CompileOptions::default()
+            },
+        )
+        .expect("compile best-effort");
+        assert!(be_ir.compatibility.compatible);
+        // Even in best-effort mode, un-enforceable allowed_ips endpoints stay excluded (fail-closed)
+        assert_eq!(be_ir.endpoints.len(), 0);
+    }
+
+    #[test]
+    fn specificity_score_ranks_deeper_wildcards_and_prevents_path_overflow() {
+        let shallow = compute_specificity_score(Some("**.example.com"), "/**");
+        let deeper = compute_specificity_score(Some("**.sub.example.com"), "/**");
+        let single = compute_specificity_score(Some("*.sub.example.com"), "/**");
+        let exact = compute_specificity_score(Some("api.sub.example.com"), "/**");
+
+        assert!(deeper > shallow, "**.sub.example.com must outrank **.example.com");
+        assert!(single > deeper, "*.sub.example.com must outrank **.sub.example.com");
+        assert!(exact > single, "exact host must outrank single-label wildcard");
+
+        let huge_path = format!("/{}", "segment/".repeat(500));
+        let wildcard_long_path = compute_specificity_score(Some("*.sub.example.com"), &huge_path);
+        assert!(
+            exact > wildcard_long_path,
+            "long path selector on wildcard host must never overflow exact host tier"
+        );
+    }
+
+    #[test]
+    fn rejects_cross_endpoint_conflicts_and_narrowing_weakening() {
+        let conflict_yaml = r#"
+version: 1
+network_policies:
+  pol_a:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: "/**"
+  pol_b:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: audit
+        access: read-only
+    binaries:
+      - path: "/**"
+"#;
+        let Err(CompileError::PolicyValidation(violations)) =
+            compile_policy_yaml(conflict_yaml, &[], &CompileOptions::default())
+        else {
+            panic!("expected endpoint_conflict_enforcement");
+        };
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.code == "endpoint_conflict_enforcement")
+        );
+
+        let weaken_yaml = r#"
+version: 1
+network_policies:
+  broad:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: "/**"
+  narrow:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        path: /v1/**
+        protocol: rest
+        enforcement: audit
+        access: read-only
+    binaries:
+      - path: "/**"
+"#;
+        let Err(CompileError::PolicyValidation(weaken_violations)) =
+            compile_policy_yaml(weaken_yaml, &[], &CompileOptions::default())
+        else {
+            panic!("expected narrower_weakens_enforcement");
+        };
+        assert!(
+            weaken_violations
+                .iter()
+                .any(|v| v.code == "narrower_weakens_enforcement")
+        );
+    }
+
+    #[test]
+    fn provider_parser_rejects_unknown_fields_duplicates_and_alias_bombs() {
+        let unknown_field = "id: acme\nunknown_extra: true\n";
+        assert!(parse_provider_profile_yaml(unknown_field).is_err());
+
+        let unknown_cred_field = "id: acme\ncredentials:\n  - name: tok\n    env_vars: [TOK]\n    mystery: 1\n";
+        assert!(parse_provider_profile_yaml(unknown_cred_field).is_err());
+
+        let duplicate_key = "id: acme\ndescription: first\ndescription: second\n";
+        assert!(parse_provider_profile_yaml(duplicate_key).is_err());
+
+        let alias_bomb = "\
+id: acme
+annotations:
+  a: &a [x, x, x, x, x, x, x, x, x, x]
+  b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a]
+  c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b, *b]
+  d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c, *c]
+";
+        assert!(parse_provider_profile_yaml(alias_bomb).is_err());
+    }
+
+    #[test]
+    fn hot_reload_diff_and_ir_canonicalize_fs_order_and_default_process() {
+        let yaml_a = "
+version: 1
+filesystem_policy:
+  read_only: [/usr, /etc, /usr]
+  read_write: [/workspace, /tmp]
+network_policies: {}
+";
+        let yaml_b = "
+version: 1
+filesystem_policy:
+  read_only: [/etc, /usr]
+  read_write: [/tmp, /workspace]
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+network_policies: {}
+";
+        let doc_a = parse_policy_yaml(yaml_a).expect("parse a");
+        let doc_b = parse_policy_yaml(yaml_b).expect("parse b");
+        assert_eq!(validate_hot_reload_diff(&doc_a, &doc_b).len(), 0);
+
+        let ir_a = compile_policy_yaml(yaml_a, &[], &CompileOptions::default()).expect("ir a");
+        let ir_b = compile_policy_yaml(yaml_b, &[], &CompileOptions::default()).expect("ir b");
+        assert_eq!(ir_a.immutable_startup, ir_b.immutable_startup);
+        assert_eq!(ir_a.immutable_startup.filesystem.read_only, vec!["/etc", "/usr"]);
+    }
+
+    #[test]
+    fn validates_tls_skip_signing_bad_host_chars_ipv6_private_mcp_globs_and_gql_persisted_denies() {
+        assert!(is_private_ip_or_cidr("::ffff:10.0.0.1"));
+        assert!(is_private_ip_or_cidr("::ffff:172.16.5.1"));
+        assert!(is_private_ip_or_cidr("::ffff:192.168.1.1"));
+        assert!(is_private_ip_or_cidr("::ffff:100.64.0.1"));
+        assert!(!is_private_ip_or_cidr("::ffff:8.8.8.8"));
+        assert!(host_pattern_matches("api.example.com", "api.example.com."));
+        assert!(is_builtin_middleware("content-guard-v2"));
+
+        let bad_yaml = r#"
+version: 1
+network_policies:
+  bad_hosts:
+    endpoints:
+      - host: "api?.example.com"
+        port: 443
+      - host: "skip.example.com"
+        port: 443
+        tls: skip
+        credential_signing: sigv4
+        signing_service: s3
+      - host: mcp.example.com
+        port: 443
+        protocol: mcp
+        enforcement: enforce
+        rules:
+          - allow:
+              method: "resources/*"
+      - host: gql.example.com
+        port: 443
+        protocol: graphql
+        enforcement: enforce
+        persisted_queries: allow_registered
+        graphql_persisted_queries:
+          hash1:
+            operation_type: query
+        rules:
+          - allow:
+              operation_type: query
+              fields: [viewer]
+        deny_rules:
+          - operation_type: query
+            fields: [secretField]
+            operation_name: SecretOp
+    binaries:
+      - path: "/**"
+"#;
+        let Err(CompileError::PolicyValidation(violations)) =
+            compile_policy_yaml(bad_yaml, &[], &CompileOptions::default())
+        else {
+            panic!("expected validation errors");
+        };
+        let codes: Vec<&str> = violations.iter().map(|v| v.code.as_str()).collect();
+        assert!(codes.contains(&"invalid_host_wildcard"));
+        assert!(codes.contains(&"tls_skip_restriction"));
+        assert!(codes.contains(&"mcp_invalid_method_glob"));
+        assert!(codes.contains(&"graphql_persisted_missing_fields"));
+        assert!(codes.contains(&"graphql_persisted_missing_operation_name"));
+    }
+
+    #[test]
+    fn reports_empty_binaries_fail_closed_finding() {
+        let yaml = "
+version: 1
+network_policies:
+  no_bins:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+";
+        let ir = compile_policy_yaml(yaml, &[], &CompileOptions::default()).expect("compile");
+        assert!(ir.compatibility.findings.iter().any(|f| f.id == "binaries-empty-deny-no_bins"));
+        assert_eq!(ir.endpoints[0].binaries.len(), 0);
     }
 }

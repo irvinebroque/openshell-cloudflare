@@ -12,7 +12,16 @@
  *   `OpenShellWasmCompiler.fromBytes(bytes)`
  */
 
-import { assertValidPolicyIR, type PolicyIR, type TranslationMode } from "./ir.js";
+import {
+  assertValidPolicyIR,
+  type CloudflareCustomResources,
+  type CloudflareInstanceType,
+  type PolicyIR,
+  type TranslationMode,
+} from "./ir.js";
+
+/** Maximum UTF-8 byte length accepted by the Wasm JSON bridge (4 MiB). */
+export const MAX_WASM_INPUT_BYTES = 4 * 1024 * 1024;
 
 export interface WasmPolicyViolation {
   code: string;
@@ -29,6 +38,7 @@ export interface WasmCompileOptions {
   dockerfile?: string;
   cpu?: number;
   memoryMib?: number;
+  instance?: CloudflareInstanceType | CloudflareCustomResources;
   inactivityTimeoutMs?: number;
   useFederatedCredentials?: boolean;
   compatibilityDate?: string;
@@ -82,9 +92,12 @@ function isRawWasmExports(
  * compiler executing inside WebAssembly (`workerd` or Node.js).
  */
 export class OpenShellWasmCompiler {
-  private readonly exports: RawWasmExports;
+  private readonly module: WebAssembly.Module;
+  private exports: RawWasmExports;
+  private poisoned = false;
 
-  private constructor(exports: RawWasmExports) {
+  private constructor(module: WebAssembly.Module, exports: RawWasmExports) {
+    this.module = module;
     this.exports = exports;
   }
 
@@ -97,7 +110,7 @@ export class OpenShellWasmCompiler {
     if (!isRawWasmExports(instance.exports)) {
       throw new TypeError("WebAssembly module does not expose required openshell-cf-wasm exports");
     }
-    return new OpenShellWasmCompiler(instance.exports);
+    return new OpenShellWasmCompiler(mod, instance.exports);
   }
 
   /**
@@ -109,7 +122,7 @@ export class OpenShellWasmCompiler {
     if (!isRawWasmExports(instance.exports)) {
       throw new TypeError("WebAssembly module does not expose required openshell-cf-wasm exports");
     }
-    return new OpenShellWasmCompiler(instance.exports);
+    return new OpenShellWasmCompiler(mod, instance.exports);
   }
 
   /**
@@ -120,13 +133,39 @@ export class OpenShellWasmCompiler {
     return OpenShellWasmCompiler.fromModule(mod);
   }
 
+  private ensureFreshInstance(): void {
+    if (!this.poisoned) {
+      return;
+    }
+    const fresh = new WebAssembly.Instance(this.module, {});
+    if (!isRawWasmExports(fresh.exports)) {
+      throw new TypeError("WebAssembly module does not expose required openshell-cf-wasm exports");
+    }
+    this.exports = fresh.exports;
+    this.poisoned = false;
+  }
+
   private callJsonBridge(fn: (ptr: number, len: number) => bigint, payload: unknown): string {
     const encoded = textEncoder.encode(JSON.stringify(payload));
-    const inPtr = this.exports.alloc(encoded.byteLength);
+    if (encoded.byteLength > MAX_WASM_INPUT_BYTES) {
+      throw new RangeError(
+        `Wasm compiler input (${encoded.byteLength} bytes) exceeds ${MAX_WASM_INPUT_BYTES}-byte limit`,
+      );
+    }
+
+    this.ensureFreshInstance();
+
+    let inPtr = 0;
     let outPtr = 0;
     let outLen = 0;
+    let trapped = false;
 
     try {
+      inPtr = this.exports.alloc(encoded.byteLength);
+      if (inPtr === 0 && encoded.byteLength > 0) {
+        this.poisoned = true;
+        throw new Error("Wasm linear memory allocation returned null pointer");
+      }
       new Uint8Array(this.exports.memory.buffer, inPtr, encoded.byteLength).set(encoded);
       const packed = fn(inPtr, encoded.byteLength);
       outPtr = Number((packed >> 32n) & 0xffffffffn);
@@ -137,10 +176,24 @@ export class OpenShellWasmCompiler {
       const copy = new Uint8Array(outLen);
       copy.set(outView);
       return textDecoder.decode(copy);
+    } catch (err) {
+      // A Wasm trap (panic / OOM / out-of-bounds) leaves linear memory and the
+      // Rust allocator in an undefined state; never invoke `dealloc` on it.
+      trapped = true;
+      this.poisoned = true;
+      throw err;
     } finally {
-      this.exports.dealloc(inPtr, encoded.byteLength);
-      if (outPtr !== 0 && outLen > 0) {
-        this.exports.dealloc(outPtr, outLen);
+      if (!trapped) {
+        try {
+          if (inPtr !== 0) {
+            this.exports.dealloc(inPtr, encoded.byteLength);
+          }
+          if (outPtr !== 0 && outLen > 0) {
+            this.exports.dealloc(outPtr, outLen);
+          }
+        } catch {
+          this.poisoned = true;
+        }
       }
     }
   }
