@@ -58,8 +58,8 @@ With `durable_object` scheduling, each Cloudflare Container runs in a **dedicate
 ### Design Principles
 
 1. **Strict One-Way DAG:** `YAML` → `openshell-cf-ir` (upstream Rust) → `PolicyIR` (`spec/policy-ir.schema.json`) → `@openshell/cloudflare-runtime` (pure Web-Standard TS) → thin Durable Object adapter.
-2. **Make Illegal States Unrepresentable:** Unsupported strict-mode features (`protocol: tcp`, `tls: skip`, `websocket`) cannot be represented in `PolicyIR.endpoints`, and `assertValidPolicyIR()` guards every runtime boundary.
-3. **Never Fake Security:** Strict mode (the default) fails closed on features Cloudflare Containers cannot enforce natively (`protocol: tcp`, `tls: skip`, `landlock: hard_requirement`, or un-opted-in `binaries:` rules). Every compatibility finding is reported explicitly as `[NATIVE]`, `[DEGRADED]`, or `[UNSUPPORTED]`.
+2. **Make Illegal States Unrepresentable:** Endpoints excluded in strict mode (`protocol: tcp`, `tls: skip`, `websocket`) cannot be represented in `PolicyIR.endpoints`, and `assertValidPolicyIR()` guards every runtime boundary.
+3. **Never Fake Security:** Strict mode (the default) fails closed on features Cloudflare Containers cannot enforce natively (`protocol: tcp`, `tls: skip`, `landlock: hard_requirement`, or un-opted-in `binaries:` rules). The compatibility report explains how the adapter handles each rule.
 4. **Zero-Dependency, Linear-Time (`O(N)`) Edge Runtime:** `@openshell/cloudflare-runtime` ships at **37.75 kB gzipped** with zero npm dependencies, zero `node:*` imports, iterative 2-row DP glob matching, and linear `indexOf` credential scanning to prevent ReDoS on adversarial payloads.
 
 ---
@@ -162,39 +162,35 @@ export class SandboxDO extends DurableObject<Env> {
 }
 ```
 
-- **Zero Wasm imports:** Instantiates synchronously in `workerd` via `new WebAssembly.Instance(wasmModule, {})` with no `wasm-bindgen` glue.
-- **Footprint & speed:** **1.03 MiB raw / 300.9 KiB gzipped**, averaging **~1.8–2.2 ms per YAML compile**.
-- **Immutability enforced live:** Network-only YAML changes bump `generation`, persist to DO SQLite storage, re-register outbound intercepts, and emit OCSF `5019` (`enabled`). Attempts to alter `filesystem_policy`, `landlock`, or `process` fail closed with HTTP `409` and emit OCSF `5019` (`retained_last_valid`).
-
 ---
 
 ## OpenShell → Cloudflare Compatibility Matrix
 
 | OpenShell Feature | Cloudflare Containers Mechanism | Status |
 |---|---|---|
-| **Outer Sandbox Isolation** | Dedicated microVM per container | **Native** |
-| **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | **Native** |
-| **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | **Native** |
-| **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | **Native** |
-| **L7 MCP** (`2025-03-26`..`2026-07-28`, legacy 64-msg batch cap, POST-only `2026-07-28`, `strict_tool_names`, `tool` rules) | [`l7/mcp.ts`](./packages/runtime/src/l7/mcp.ts) | **Native** |
-| **L7 JSON-RPC & SQL (audit-only)** | [`l7/jsonrpc.ts`](./packages/runtime/src/l7/jsonrpc.ts) | **Native** |
-| **Credential Placeholders & Binding** (`openshell:resolve:env:*`, `v<REV>_*`, `s<HANDLE>_*`, provider aliases, `auth_style`, `BodyPlaceholderGuard`, `request_body_credential_rewrite`, CWE-113) | Out-of-VM [`credentials.ts`](./packages/runtime/src/credentials.ts) + Workers Secrets / Secrets Store + `redirect: "manual"` | **Native** |
-| **AWS SigV4 Proxy Re-Signing & Zero-Secret OIDC** (`sigv4`, `sigv4:body`, `sigv4:no_body`) | Pure WebCrypto `crypto.subtle` SigV4 signer **or** Cloudflare Federated Credentials (`aws`, `google-cloud`, `anthropic`, `openai`) | **Native** |
-| **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | **Native** |
-| **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | **Native** |
-| **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | **Native** |
-| **`filesystem_policy` & `landlock`** | Dedicated microVM + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** — requires [Landlock ABI 3+ in the guest kernel](https://github.com/cloudflare/containers/issues/274) |
-| **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** — enforcement is per microVM |
-| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** — TCP interception [already exists behind `workerd_experimental`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349). WebSockets require outbound upgrade forwarding. |
+| **Outer Sandbox Isolation** | Dedicated microVM per container | ✅ **Supported** |
+| **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | ✅ **Supported** |
+| **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | ✅ **Supported** |
+| **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | ✅ **Supported** |
+| **L7 MCP** (`2025-03-26`..`2026-07-28`, legacy 64-msg batch cap, POST-only `2026-07-28`, `strict_tool_names`, `tool` rules) | [`l7/mcp.ts`](./packages/runtime/src/l7/mcp.ts) | ✅ **Supported** |
+| **L7 JSON-RPC & SQL (audit-only)** | [`l7/jsonrpc.ts`](./packages/runtime/src/l7/jsonrpc.ts) | ✅ **Supported** |
+| **Credential Placeholders & Binding** (`openshell:resolve:env:*`, `v<REV>_*`, `s<HANDLE>_*`, provider aliases, `auth_style`, `BodyPlaceholderGuard`, `request_body_credential_rewrite`, CWE-113) | Out-of-VM [`credentials.ts`](./packages/runtime/src/credentials.ts) + Workers Secrets / Secrets Store + `redirect: "manual"` | ✅ **Supported** |
+| **AWS SigV4 Proxy Re-Signing & Zero-Secret OIDC** (`sigv4`, `sigv4:body`, `sigv4:no_body`) | Pure WebCrypto `crypto.subtle` SigV4 signer **or** Cloudflare Federated Credentials (`aws`, `google-cloud`, `anthropic`, `openai`) | ✅ **Supported** |
+| **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | ✅ **Supported** |
+| **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | ✅ **Supported** |
+| **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | ✅ **Supported** |
+| **`filesystem_policy` & `landlock`** | The bootstrap drops capabilities with `setpriv` and checks for Landlock. Strict mode rejects `hard_requirement`. | Requires [Landlock ABI 3+ in the guest](https://github.com/cloudflare/containers/issues/274) |
+| **`binaries:` Per-Binary Egress Rules** | `/**` applies to the whole VM. Strict mode rejects specific executable paths unless you opt into VM-wide rules with `--allow-vm-scoped-binaries`. | Per microVM only |
+| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | The adapter intercepts HTTP and HTTPS. Strict mode rejects raw TCP, TLS passthrough, and WebSocket inspection rules. | TCP interception is gated by [`workerd_experimental`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349). WebSockets need upgrade forwarding. |
 
 ### Current compatibility limits
 
-| Feature | Limit | Example |
+| Feature | What would enable support | Example |
 |---|---|---|
-| Raw TCP and TLS passthrough | The adapter uses HTTP and HTTPS interception. Raw TCP and `tls: skip` need TCP interception with hostname routing. | PostgreSQL, Redis, SSH, and clients that pin certificates |
-| Outbound WebSockets | The adapter needs the outbound proxy to forward the `101 Switching Protocols` response before it can inspect frames or rewrite credentials. | WebSocket-based MCP tools |
-| Filesystem rules | A dedicated microVM isolates the container from other workloads. Protecting files from an agent inside the same VM requires guest support for [Landlock ABI 3 or newer](https://github.com/cloudflare/containers/issues/274) and a process that applies the rules. | Letting an agent edit code while keeping its test suite read-only |
-| Per-binary egress | Outbound interception identifies the VM, so it cannot distinguish individual processes inside it. | Run tools with different network permissions in separate containers. |
+| Raw TCP and TLS passthrough | Make [`interceptOutboundTcp()`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349) generally available and add hostname routing for domain-specific rules. | PostgreSQL, Redis, SSH, and clients that pin certificates |
+| Outbound WebSockets | Forward `101 Switching Protocols` upgrades through `interceptOutboundHttp(s)` so Workers can inspect frames using `WebSocketPair`. | WebSocket-based MCP tools |
+| Filesystem rules | Enable [Landlock ABI 3+](https://github.com/cloudflare/containers/issues/274) in the guest kernel and apply filesystem rules before the agent starts. | Let an agent edit code while keeping its test suite read-only. |
+| Per-binary egress | Identify which process opened each outbound connection. Today, tools with different permissions can run in separate containers. | Allow `git` to reach GitHub while restricting other tools. |
 
 ---
 
