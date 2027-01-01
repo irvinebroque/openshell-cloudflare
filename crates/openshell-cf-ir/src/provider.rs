@@ -148,9 +148,37 @@ pub fn parse_provider_profile_yaml(source: &str) -> Result<ProviderProfile, Prov
     let value: serde_yml::Value = serde_yml::from_str_with_config(source, &config)
         .map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
 
-    if let Some(endpoints) = value.get("endpoints").and_then(serde_yml::Value::as_sequence) {
+    openshell_policy_schema::yaml::reject_null_objects(
+        &value,
+        &[
+            "annotations",
+            "discovery",
+            "endpoints.*",
+            "endpoints.*.credential_binding",
+            "endpoints.*.graphql",
+            "endpoints.*.json_rpc",
+            "endpoints.*.mcp",
+            "endpoints.*.graphql_persisted_queries",
+            "endpoints.*.graphql_persisted_queries.*",
+            "endpoints.*.rules.*",
+            "endpoints.*.rules.*.allow",
+            "endpoints.*.rules.*.allow.query",
+            "endpoints.*.rules.*.allow.params",
+            "endpoints.*.deny_rules.*",
+            "endpoints.*.deny_rules.*.query",
+            "endpoints.*.deny_rules.*.params",
+        ],
+    )
+    .map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
+
+    if let Some(endpoints) = value
+        .untag_ref()
+        .as_mapping()
+        .and_then(|map| map.get("endpoints"))
+        .and_then(|v| v.untag_ref().as_sequence())
+    {
         for (idx, ep) in endpoints.iter().enumerate() {
-            if let Some(rule_path) = find_empty_graphql_fields_yml(ep) {
+            if let Some(rule_path) = openshell_policy_schema::first_empty_graphql_fields(ep) {
                 return Err(ProviderParseError::Schema(format!(
                     "endpoints[{idx}].{rule_path}: {}",
                     openshell_policy_schema::EMPTY_GRAPHQL_FIELDS_MESSAGE
@@ -162,40 +190,6 @@ pub fn parse_provider_profile_yaml(source: &str) -> Result<ProviderProfile, Prov
     let profile: ProviderProfile = serde_yml::from_value(&value)
         .map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
     Ok(profile)
-}
-
-fn find_empty_graphql_fields_yml(ep: &serde_yml::Value) -> Option<String> {
-    let check_rule = |rule: &serde_yml::Value| -> bool {
-        let Some(map) = rule.as_mapping() else {
-            return false;
-        };
-        let has_op = ["operation_type", "operation_name"].iter().any(|k| {
-            map.get(k)
-                .and_then(serde_yml::Value::as_str)
-                .is_some_and(|s| !s.is_empty())
-        });
-        let empty_fields = map
-            .get("fields")
-            .and_then(serde_yml::Value::as_sequence)
-            .is_some_and(Vec::is_empty);
-        has_op && empty_fields
-    };
-
-    if let Some(rules) = ep.get("rules").and_then(serde_yml::Value::as_sequence) {
-        for (idx, rule) in rules.iter().enumerate() {
-            if rule.get("allow").is_some_and(check_rule) {
-                return Some(format!("rules[{idx}].allow"));
-            }
-        }
-    }
-    if let Some(denies) = ep.get("deny_rules").and_then(serde_yml::Value::as_sequence) {
-        for (idx, deny) in denies.iter().enumerate() {
-            if check_rule(deny) {
-                return Some(format!("deny_rules[{idx}]"));
-            }
-        }
-    }
-    None
 }
 
 /// Returns `true` if `id` matches `^[a-z0-9-]+$` (non-empty lowercase kebab-case).

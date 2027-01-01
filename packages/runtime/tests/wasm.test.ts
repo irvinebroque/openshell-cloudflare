@@ -293,4 +293,54 @@ describe("OpenShell Wasm Compiler + Live YAML Hot-Reload", () => {
     );
     expect(avgMs).toBeLessThan(15);
   });
+
+  it("C5: raw Wasm compile_policy_json(0, 0) and diff_policies_json(0, 0) never trap on null/empty input", async () => {
+    const mod = await WebAssembly.compile(wasmBytes);
+    const instance = await WebAssembly.instantiate(mod, {});
+    const exports = instance.exports as {
+      memory: WebAssembly.Memory;
+      compile_policy_json: (ptr: number, len: number) => bigint;
+      diff_policies_json: (ptr: number, len: number) => bigint;
+      dealloc: (ptr: number, len: number) => void;
+    };
+    const decoder = new TextDecoder();
+
+    const readPacked = (packed: bigint): Record<string, unknown> => {
+      const outPtr = Number((packed >> 32n) & 0xffffffffn);
+      const outLen = Number(packed & 0xffffffffn);
+      const slice = new Uint8Array(exports.memory.buffer, outPtr, outLen);
+      const text = decoder.decode(slice);
+      exports.dealloc(outPtr, outLen);
+      return JSON.parse(text) as Record<string, unknown>;
+    };
+
+    const compileNullEmpty = readPacked(exports.compile_policy_json(0, 0));
+    expect(compileNullEmpty.ok).toBe(false);
+    expect(typeof compileNullEmpty.error).toBe("string");
+
+    const compileNullNonEmpty = readPacked(exports.compile_policy_json(0, 8));
+    expect(compileNullNonEmpty.ok).toBe(false);
+    expect(compileNullNonEmpty.error).toBe("null input pointer");
+
+    const diffNullEmpty = readPacked(exports.diff_policies_json(0, 0));
+    expect(diffNullEmpty.ok).toBe(false);
+    expect(diffNullEmpty.hotReloadable).toBe(false);
+  });
+
+  it("C6: rejects a 14-level provider YAML Billion Laughs alias bomb in Wasm without memory blowup", () => {
+    const bombLines = [
+      "id: bomb",
+      "a0: &a0 [x, x, x, x]",
+      ...Array.from(
+        { length: 13 },
+        (_, i) => `a${i + 1}: &a${i + 1} [*a${i}, *a${i}, *a${i}, *a${i}]`,
+      ),
+      "credentials: []",
+    ];
+    const result = compiler.compilePolicyYaml({
+      policyYaml: "version: 1\nnetwork_policies: {}\n",
+      providerYamls: [bombLines.join("\n")],
+    });
+    expect(result.ok).toBe(false);
+  });
 });

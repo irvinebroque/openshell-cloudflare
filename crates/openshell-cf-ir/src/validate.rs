@@ -9,8 +9,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Component, Path};
 
 use openshell_policy_schema::{
-    LandlockCompatibility, NetworkEndpoint, ParseLimits, PolicyDocument, normalize_path,
-    parse_policy_with_limits,
+    LandlockCompatibility, NetworkEndpoint, ParameterMatcher, ParseLimits, PolicyDocument,
+    QueryMatcher, normalize_path, parse_policy_with_limits,
 };
 use serde::{Deserialize, Serialize};
 
@@ -261,8 +261,25 @@ pub fn is_private_ip_or_cidr(raw: &str) -> bool {
     }
 }
 
+/// Returns `true` if a DNS label matches WHATWG URL Standard's "ends in a number"
+/// syntax (all decimal digits or `0x`/`0X` hex), catching non-canonical/shorthand
+/// IPv4 literals like `127.1`, `2130706433`, `0x7f000001`, and `0177.0.0.1`.
+fn is_whatwg_numeric_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
+}
+
 /// Validate `OpenShell` DNS hostname wildcard rules:
 /// - Only valid DNS hostname characters (ASCII alphanumeric, `-`, `_`, `.`, and `*`).
+/// - Rejects WHATWG numeric final labels (shorthand/octal/hex/integer IPv4 literals).
 /// - At least 3 non-empty labels for wildcards (rejects `*.com`, `api*.com`, `example.*`, `*`, `**`).
 /// - `**` is allowed ONLY as the entire first label (`**.example.com`).
 /// - `*` may appear within the first label (`*.example.com`, `*-api.example.com`)
@@ -281,6 +298,15 @@ pub fn validate_host_wildcard(host: &str) -> Result<(), String> {
     let labels: Vec<&str> = trimmed.split('.').collect();
     if labels.iter().any(|l| l.is_empty()) {
         return Err(format!("host '{trimmed}' contains an empty DNS label"));
+    }
+
+    if labels
+        .last()
+        .is_some_and(|last| is_whatwg_numeric_label(last))
+    {
+        return Err(format!(
+            "host '{trimmed}' ends with a numeric label (shorthand/non-canonical IPv4 literals are rejected)"
+        ));
     }
 
     if !trimmed.contains('*') {
@@ -347,6 +373,93 @@ pub fn host_pattern_matches(pattern: &str, host: &str) -> bool {
         .iter()
         .zip(host_labels.iter())
         .all(|(p, h)| single_label_wildcard_match(p, h))
+}
+
+/// Returns `true` if two DNS host patterns can match at least one common hostname.
+#[must_use]
+pub fn host_patterns_overlap(pattern_a: &str, pattern_b: &str) -> bool {
+    let a = pattern_a.trim().trim_end_matches('.').to_ascii_lowercase();
+    let b = pattern_b.trim().trim_end_matches('.').to_ascii_lowercase();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == "*" || a == "**" || b == "*" || b == "**" || a == b {
+        return true;
+    }
+    if host_pattern_matches(&a, &b) || host_pattern_matches(&b, &a) {
+        return true;
+    }
+
+    let labels_a: Vec<&str> = a.split('.').collect();
+    let labels_b: Vec<&str> = b.split('.').collect();
+    let multi_a = labels_a.strip_prefix(&["**"]);
+    let multi_b = labels_b.strip_prefix(&["**"]);
+
+    match (multi_a, multi_b) {
+        (Some(tail_a), Some(tail_b)) => {
+            let shared = tail_a.len().min(tail_b.len());
+            let suf_a = &tail_a[tail_a.len() - shared..];
+            let suf_b = &tail_b[tail_b.len() - shared..];
+            suf_a
+                .iter()
+                .zip(suf_b.iter())
+                .all(|(la, lb)| single_label_patterns_overlap(la, lb))
+        }
+        (Some(tail_a), None) => {
+            labels_b.len() > tail_a.len()
+                && tail_a
+                    .iter()
+                    .zip(labels_b[labels_b.len() - tail_a.len()..].iter())
+                    .all(|(la, lb)| single_label_patterns_overlap(la, lb))
+        }
+        (None, Some(tail_b)) => {
+            labels_a.len() > tail_b.len()
+                && labels_a[labels_a.len() - tail_b.len()..]
+                    .iter()
+                    .zip(tail_b.iter())
+                    .all(|(la, lb)| single_label_patterns_overlap(la, lb))
+        }
+        (None, None) => {
+            labels_a.len() == labels_b.len()
+                && labels_a
+                    .iter()
+                    .zip(labels_b.iter())
+                    .all(|(la, lb)| single_label_patterns_overlap(la, lb))
+        }
+    }
+}
+
+fn single_label_patterns_overlap(pat_a: &str, pat_b: &str) -> bool {
+    if pat_a == "*" || pat_b == "*" || pat_a == pat_b {
+        return true;
+    }
+    let a = pat_a.as_bytes();
+    let b = pat_b.as_bytes();
+    let mut dp = vec![vec![false; b.len() + 1]; a.len() + 1];
+    dp[0][0] = true;
+    for i in 0..=a.len() {
+        for j in 0..=b.len() {
+            if !dp[i][j] {
+                continue;
+            }
+            if i < a.len() && a[i] == b'*' {
+                dp[i + 1][j] = true;
+                if j < b.len() {
+                    dp[i][j + 1] = true;
+                }
+            }
+            if j < b.len() && b[j] == b'*' {
+                dp[i][j + 1] = true;
+                if i < a.len() {
+                    dp[i + 1][j] = true;
+                }
+            }
+            if i < a.len() && j < b.len() && a[i] != b'*' && b[j] != b'*' && a[i] == b[j] {
+                dp[i + 1][j + 1] = true;
+            }
+        }
+    }
+    dp[a.len()][b.len()]
 }
 
 fn single_label_wildcard_match(pattern: &str, text: &str) -> bool {
@@ -471,7 +584,7 @@ pub fn validate_policy(doc: &PolicyDocument) -> Vec<PolicyViolation> {
         for (ep_idx, ep) in rule.endpoints.iter().enumerate() {
             let ep_path = format!("{rule_path}.endpoints[{ep_idx}]");
             validate_endpoint(ep, &ep_path, &mut violations);
-            if ep.tls == "skip" && !ep.host.trim().is_empty() {
+            if ep.tls.trim() == "skip" && !ep.host.trim().is_empty() {
                 tls_skip_hosts.push(ep.host.trim().to_ascii_lowercase());
             }
         }
@@ -523,10 +636,11 @@ pub fn validate_policy(doc: &PolicyDocument) -> Vec<PolicyViolation> {
             ));
         }
 
-        let on_error = if mw.on_error.is_empty() {
+        let trimmed_on_error = mw.on_error.trim();
+        let on_error = if trimmed_on_error.is_empty() {
             "fail_closed"
         } else {
-            mw.on_error.as_str()
+            trimmed_on_error
         };
         if on_error != "fail_closed" && on_error != "fail_open" {
             violations.push(PolicyViolation::new(
@@ -581,7 +695,7 @@ fn middleware_selects_host(
         || sel
             .include
             .iter()
-            .any(|pattern| host_pattern_matches(pattern, host));
+            .any(|pattern| host_patterns_overlap(pattern, host));
     let excluded = sel
         .exclude
         .iter()
@@ -628,7 +742,8 @@ fn validate_fs_path(
             format!("filesystem path '{path_str}' must not contain parent traversal ('..')"),
         ));
     }
-    if is_read_write && path_str.trim_end_matches('/').is_empty() {
+    if is_read_write && (path_str.trim_end_matches('/').is_empty() || normalize_path(path_str) == "/")
+    {
         violations.push(PolicyViolation::new(
             "overly_broad_path",
             field_path,
@@ -929,6 +1044,10 @@ pub fn validate_endpoint(
         }
     }
 
+    // Ensure all `{ any: [...] }` matchers across query/tool/params are non-empty
+    // (required by PolicyIR JSON Schema `minItems: 1`).
+    validate_endpoint_any_matchers(ep, ep_path, violations);
+
     // Protocol-specific L7 matcher validation
     match protocol {
         "rest" => validate_rest_matchers(ep, ep_path, violations),
@@ -937,6 +1056,68 @@ pub fn validate_endpoint(
         "json-rpc" => validate_json_rpc_matchers(ep, ep_path, violations),
         "sql" => validate_sql_matchers(ep, ep_path, violations),
         _ => {}
+    }
+}
+
+fn validate_query_matcher(
+    matcher: &QueryMatcher,
+    field_path: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    if let QueryMatcher::Any(any) = matcher
+        && any.any.is_empty()
+    {
+        violations.push(PolicyViolation::new(
+            "empty_any_matcher",
+            field_path,
+            "matcher 'any' list must contain at least one pattern",
+        ));
+    }
+}
+
+fn validate_param_matcher(
+    matcher: &ParameterMatcher,
+    field_path: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    match matcher {
+        ParameterMatcher::Matcher(qm) => validate_query_matcher(qm, field_path, violations),
+        ParameterMatcher::Object(map) => {
+            for (k, sub) in map {
+                validate_param_matcher(sub, &format!("{field_path}.{k}"), violations);
+            }
+        }
+    }
+}
+
+fn validate_endpoint_any_matchers(
+    ep: &NetworkEndpoint,
+    ep_path: &str,
+    violations: &mut Vec<PolicyViolation>,
+) {
+    for (idx, rule) in ep.rules.iter().enumerate() {
+        let rp = format!("{ep_path}.rules[{idx}].allow");
+        for (k, qm) in &rule.allow.query {
+            validate_query_matcher(qm, &format!("{rp}.query.{k}"), violations);
+        }
+        if let Some(ref tool) = rule.allow.tool {
+            validate_query_matcher(tool, &format!("{rp}.tool"), violations);
+        }
+        for (k, pm) in &rule.allow.params {
+            validate_param_matcher(pm, &format!("{rp}.params.{k}"), violations);
+        }
+    }
+    for (idx, deny) in ep.deny_rules.iter().enumerate() {
+        let rp = format!("{ep_path}.deny_rules[{idx}]");
+        for (k, qm) in &deny.query {
+            validate_query_matcher(qm, &format!("{rp}.query.{k}"), violations);
+        }
+        if let Some(ref tool) = deny.tool {
+            validate_query_matcher(tool, &format!("{rp}.tool"), violations);
+        }
+        for (k, pm) in &deny.params {
+            validate_param_matcher(pm, &format!("{rp}.params.{k}"), violations);
+        }
     }
 }
 

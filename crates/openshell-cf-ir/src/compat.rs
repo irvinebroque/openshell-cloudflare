@@ -92,7 +92,8 @@ pub fn compute_intercept_registrations(
         policy_key: String,
         host: String,
         port: u16,
-        plaintext: bool,
+        needs_http: bool,
+        needs_https: bool,
     }
 
     let all_policy_keys: Vec<String> = doc.network_policies.keys().cloned().collect();
@@ -109,15 +110,18 @@ pub fn compute_intercept_registrations(
             if host.contains('*') {
                 has_wildcard_host = true;
             }
+            let is_host_internal = host == "host.openshell.internal";
             for port in ep.effective_ports() {
-                let plaintext = port == 80
-                    || ep.allow_plaintext_credentials
-                    || host == "host.openshell.internal";
+                // `allow_plaintext_credentials: true` permits plaintext HTTP alongside
+                // TLS, but MUST NOT suppress HTTPS interception on port 443 or custom TLS ports.
+                let needs_http = port == 80 || is_host_internal || ep.allow_plaintext_credentials;
+                let needs_https = port != 80 && !is_host_internal;
                 supported.push(TargetItem {
                     policy_key: policy_key.clone(),
                     host: host.clone(),
                     port,
-                    plaintext,
+                    needs_http,
+                    needs_https,
                 });
             }
         }
@@ -138,15 +142,14 @@ pub fn compute_intercept_registrations(
             let mut extra_https_ports: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
 
             for item in &supported {
-                if item.port == 80 || item.port == 443 {
-                    continue;
-                }
-                if item.plaintext {
+                // `AllHttp` covers HTTP on port 80; `Https("*")` covers HTTPS on port 443.
+                if item.needs_http && item.port != 80 {
                     extra_http
                         .entry(format!("{}:{}", item.host, item.port))
                         .or_default()
                         .insert(item.policy_key.clone());
-                } else {
+                }
+                if item.needs_https && item.port != 443 {
                     extra_https_ports
                         .entry(item.port)
                         .or_default()
@@ -188,21 +191,28 @@ pub fn compute_intercept_registrations(
         InterceptStrategy::Exact => {
             let mut exact_map: BTreeMap<(InterceptKind, String), BTreeSet<String>> = BTreeMap::new();
             for item in &supported {
-                let kind = if item.plaintext {
-                    InterceptKind::Http
-                } else {
-                    InterceptKind::Https
-                };
-                let default_port = if kind == InterceptKind::Http { 80 } else { 443 };
-                let target = if item.port == default_port {
-                    item.host.clone()
-                } else {
-                    format!("{}:{}", item.host, item.port)
-                };
-                exact_map
-                    .entry((kind, target))
-                    .or_default()
-                    .insert(item.policy_key.clone());
+                if item.needs_http {
+                    let target = if item.port == 80 {
+                        item.host.clone()
+                    } else {
+                        format!("{}:{}", item.host, item.port)
+                    };
+                    exact_map
+                        .entry((InterceptKind::Http, target))
+                        .or_default()
+                        .insert(item.policy_key.clone());
+                }
+                if item.needs_https {
+                    let target = if item.port == 443 {
+                        item.host.clone()
+                    } else {
+                        format!("{}:{}", item.host, item.port)
+                    };
+                    exact_map
+                        .entry((InterceptKind::Https, target))
+                        .or_default()
+                        .insert(item.policy_key.clone());
+                }
             }
 
             for ((kind, target), keys) in exact_map {

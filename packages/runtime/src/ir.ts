@@ -72,6 +72,7 @@ export interface ImmutableStartupIr {
 export interface ContainerPlanIr {
   schedulingPolicy: "durable_object";
   image: string;
+  imageKey?: string;
   dockerfile?: string;
   instance: CloudflareInstanceType | CloudflareCustomResources;
   enableInternet: false;
@@ -466,6 +467,8 @@ export function assertValidPolicyIR(value: unknown): asserts value is PolicyIR {
   if (
     typeof container.image !== "string" ||
     container.image.length === 0 ||
+    (container.imageKey !== undefined &&
+      (typeof container.imageKey !== "string" || container.imageKey.length === 0)) ||
     typeof container.workdir !== "string" ||
     !container.workdir.startsWith("/")
   ) {

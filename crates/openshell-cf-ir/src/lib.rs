@@ -711,4 +711,258 @@ network_policies:
         assert!(ir.compatibility.findings.iter().any(|f| f.id == "binaries-empty-deny-no_bins"));
         assert_eq!(ir.endpoints[0].binaries.len(), 0);
     }
+
+    #[test]
+    fn c6_rejects_provider_null_mappings_and_tagged_or_persisted_empty_graphql_fields() {
+        let null_map = "\
+id: acme
+endpoints:
+  - host: api.example.com
+    port: 443
+    graphql: null
+";
+        assert!(
+            parse_provider_profile_yaml(null_map).is_err(),
+            "null YAML mapping value must be rejected"
+        );
+
+        let tagged_empty_fields = "\
+id: acme
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: graphql
+    rules:
+      - allow:
+          operation_type: query
+          fields: !List []
+";
+        let err = parse_provider_profile_yaml(tagged_empty_fields)
+            .expect_err("tagged empty GraphQL fields must be rejected");
+        assert!(err.to_string().contains("fields"), "unexpected error: {err}");
+
+        let persisted_empty_fields = "\
+id: acme
+endpoints:
+  - host: api.example.com
+    port: 443
+    protocol: graphql
+    graphql_persisted_queries:
+      GetViewer:
+        operation_type: query
+        fields: []
+";
+        let err = parse_provider_profile_yaml(persisted_empty_fields)
+            .expect_err("empty GraphQL persisted query fields must be rejected");
+        assert!(err.to_string().contains("fields"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn h9_allow_plaintext_credentials_never_suppresses_https_intercepts() {
+        let policy = r#"
+version: 1
+network_policies:
+  dual_443:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        access: read-only
+        allow_plaintext_credentials: true
+    binaries:
+      - path: "/**"
+  custom_8443:
+    endpoints:
+      - host: custom.example.com
+        port: 8443
+        protocol: rest
+        access: read-only
+        allow_plaintext_credentials: true
+    binaries:
+      - path: "/**"
+"#;
+        let exact_opts = CompileOptions {
+            enable_hot_reload: false,
+            ..CompileOptions::default()
+        };
+        let exact_ir = compile_policy_yaml(policy, &[], &exact_opts).expect("compile exact");
+        let exact_pairs: Vec<(InterceptKind, Option<&str>)> = exact_ir
+            .intercepts
+            .iter()
+            .map(|i| (i.kind, i.target.as_deref()))
+            .collect();
+        assert!(exact_pairs.contains(&(InterceptKind::Https, Some("api.example.com"))));
+        assert!(exact_pairs.contains(&(InterceptKind::Http, Some("api.example.com:443"))));
+        assert!(exact_pairs.contains(&(InterceptKind::Https, Some("custom.example.com:8443"))));
+        assert!(exact_pairs.contains(&(InterceptKind::Http, Some("custom.example.com:8443"))));
+
+        let wildcard_ir =
+            compile_policy_yaml(policy, &[], &CompileOptions::default()).expect("compile wildcard");
+        let wildcard_pairs: Vec<(InterceptKind, Option<&str>)> = wildcard_ir
+            .intercepts
+            .iter()
+            .map(|i| (i.kind, i.target.as_deref()))
+            .collect();
+        assert!(wildcard_pairs.contains(&(InterceptKind::Https, Some("*"))));
+        assert!(wildcard_pairs.contains(&(InterceptKind::Https, Some("*:8443"))));
+        assert!(wildcard_pairs.contains(&(InterceptKind::AllHttp, None)));
+        assert!(wildcard_pairs.contains(&(InterceptKind::Http, Some("api.example.com:443"))));
+        assert!(wildcard_pairs.contains(&(InterceptKind::Http, Some("custom.example.com:8443"))));
+    }
+
+    #[test]
+    fn h10_hardens_validator_against_dot_root_empty_any_tls_skip_overlap_and_numeric_tlds() {
+        let dot_root = r"
+version: 1
+filesystem_policy:
+  read_write:
+    - /.
+    - /./
+network_policies: {}
+";
+        let Err(CompileError::PolicyValidation(violations)) =
+            compile_policy_yaml(dot_root, &[], &CompileOptions::default())
+        else {
+            panic!("expected policy validation error for /.");
+        };
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|v| v.code == "overly_broad_path")
+                .count(),
+            2
+        );
+
+        let empty_any = r"
+version: 1
+network_policies:
+  rest_ep:
+    endpoints:
+      - host: api.example.com
+        port: 443
+        protocol: rest
+        rules:
+          - allow:
+              method: GET
+              path: /v1/**
+              query:
+                filter:
+                  any: []
+  mcp_ep:
+    endpoints:
+      - host: mcp.example.com
+        port: 443
+        protocol: mcp
+        rules:
+          - allow:
+              method: tools/call
+              tool:
+                any: []
+        deny_rules:
+          - method: tools/call
+            params:
+              nested:
+                mode:
+                  any: []
+";
+        let Err(CompileError::PolicyValidation(violations)) =
+            compile_policy_yaml(empty_any, &[], &CompileOptions::default())
+        else {
+            panic!("expected empty_any_matcher validation errors");
+        };
+        assert_eq!(
+            violations
+                .iter()
+                .filter(|v| v.code == "empty_any_matcher")
+                .count(),
+            3
+        );
+
+        let wildcard_tls_skip = r#"
+version: 1
+network_middlewares:
+  guard:
+    middleware: openshell/regex
+    order: 1
+    on_error: " fail_closed "
+    endpoints:
+      include:
+        - api.example.com
+network_policies:
+  raw:
+    endpoints:
+      - host: "*.example.com"
+        port: 443
+        tls: " skip "
+"#;
+        let Err(CompileError::PolicyValidation(violations)) =
+            compile_policy_yaml(wildcard_tls_skip, &[], &CompileOptions::default())
+        else {
+            panic!("expected middleware_tls_skip_conflict");
+        };
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.code == "middleware_tls_skip_conflict")
+        );
+
+        for bad_host in ["127.1", "2852039166", "0x7f000001", "0177.0.0.1"] {
+            assert!(
+                validate_host_wildcard(bad_host).is_err(),
+                "{bad_host} must be rejected by validate_host_wildcard"
+            );
+        }
+    }
+
+    #[test]
+    fn h3_and_h11_set_image_key_and_reject_unsafe_compile_options() {
+        let ir = compile_policy_yaml(SRE_POLICY, &[AWS_PROVIDER], &CompileOptions::default())
+            .expect("compile default sre");
+        assert_eq!(ir.container.image_key.as_deref(), Some("sandbox"));
+
+        for (label, opts) in [
+            (
+                "image newline injection",
+                CompileOptions {
+                    image: Some("debian:trixie-slim\nRUN id".to_owned()),
+                    ..CompileOptions::default()
+                },
+            ),
+            (
+                "workdir newline injection",
+                CompileOptions {
+                    workdir: Some("/workspace\nRUN id".to_owned()),
+                    ..CompileOptions::default()
+                },
+            ),
+            (
+                "workdir relative path",
+                CompileOptions {
+                    workdir: Some("workspace".to_owned()),
+                    ..CompileOptions::default()
+                },
+            ),
+            (
+                "workdir traversal",
+                CompileOptions {
+                    workdir: Some("/workspace/../etc".to_owned()),
+                    ..CompileOptions::default()
+                },
+            ),
+            (
+                "dockerfile control char",
+                CompileOptions {
+                    dockerfile: Some("./Dockerfile\r\nEVIL".to_owned()),
+                    ..CompileOptions::default()
+                },
+            ),
+        ] {
+            let err = compile_policy_yaml(SRE_POLICY, &[], &opts)
+                .expect_err(&format!("{label} must fail"));
+            assert!(
+                matches!(err, CompileError::InvalidOption(_)),
+                "{label}: expected InvalidOption, got {err:?}"
+            );
+        }
+    }
 }

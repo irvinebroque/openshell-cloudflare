@@ -112,19 +112,60 @@ function generateHexBytes(byteCount: number): string {
   return out;
 }
 
-function parseHostHeaderHostname(hostHeader: string): string {
+const NULL_BODY_STATUSES = new Set<number>([101, 204, 205, 304]);
+
+interface ParsedHostAuthority {
+  hostname: string;
+  port?: number;
+  invalid?: boolean;
+}
+
+function parseStrictPort(rawPort: string): number | null {
+  if (rawPort.length === 0 || !/^\d{1,5}$/.test(rawPort)) {
+    return null;
+  }
+  const num = Number(rawPort);
+  return Number.isInteger(num) && num >= 1 && num <= 65_535 ? num : null;
+}
+
+function parseHostHeaderAuthority(hostHeader: string): ParsedHostAuthority {
   const trimmed = hostHeader.trim();
+  if (trimmed.length === 0 || /[\s/@\\]/.test(trimmed)) {
+    return { hostname: "", invalid: true };
+  }
   if (trimmed.startsWith("[")) {
     const close = trimmed.indexOf("]");
-    if (close !== -1) {
-      return normalizeHostname(trimmed.slice(0, close + 1));
+    if (close === -1) {
+      return { hostname: "", invalid: true };
     }
+    const hostPart = normalizeHostname(trimmed.slice(0, close + 1));
+    const rest = trimmed.slice(close + 1);
+    if (rest.length === 0) {
+      return { hostname: hostPart };
+    }
+    if (!rest.startsWith(":")) {
+      return { hostname: "", invalid: true };
+    }
+    const parsedPort = parseStrictPort(rest.slice(1));
+    if (parsedPort === null) {
+      return { hostname: "", invalid: true };
+    }
+    return { hostname: hostPart, port: parsedPort };
   }
-  const colonIdx = trimmed.lastIndexOf(":");
-  if (colonIdx !== -1 && trimmed.indexOf(":") === colonIdx) {
-    return normalizeHostname(trimmed.slice(0, colonIdx));
+
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx !== -1) {
+    if (trimmed.indexOf(":", colonIdx + 1) !== -1) {
+      return { hostname: "", invalid: true };
+    }
+    const hostPart = normalizeHostname(trimmed.slice(0, colonIdx));
+    const parsedPort = parseStrictPort(trimmed.slice(colonIdx + 1));
+    if (hostPart.length === 0 || parsedPort === null) {
+      return { hostname: "", invalid: true };
+    }
+    return { hostname: hostPart, port: parsedPort };
   }
-  return normalizeHostname(trimmed);
+  return { hostname: normalizeHostname(trimmed) };
 }
 
 function isSseResponse(contentType: string | null): boolean {
@@ -186,26 +227,26 @@ export async function readBoundedBodyBytes(
   const reader = source.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let withinLimit = true;
 
-  const pump = async (): Promise<boolean> => {
-    const { done, value } = await reader.read();
-    if (done) {
-      return true;
-    }
-    if (value && value.byteLength > 0) {
-      total += value.byteLength;
-      if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
-        return false;
-      }
-      chunks.push(value);
-    }
-    return pump();
-  };
-
-  let withinLimit: boolean;
   try {
-    withinLimit = await pump();
+    for (;;) {
+      // oxlint-disable-next-line no-await-in-loop -- sequential stream chunk read avoids recursive stack growth
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value && value.byteLength > 0) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          // oxlint-disable-next-line no-await-in-loop -- single cancellation before immediate exit
+          await reader.cancel().catch(() => {});
+          withinLimit = false;
+          break;
+        }
+        chunks.push(value);
+      }
+    }
   } finally {
     reader.releaseLock();
   }
@@ -380,7 +421,7 @@ export class OpenShellRuntimeEngine {
     // 2. SNI vs Host authority mismatch checks
     const expectedSni = options?.expectedSniHost ?? this.expectedSniHost;
     const hostHeader = request.headers.get("host");
-    const hostHeaderHostname = hostHeader ? parseHostHeaderHostname(hostHeader) : undefined;
+    const hostAuthority = hostHeader !== null ? parseHostHeaderAuthority(hostHeader) : undefined;
 
     if (
       expectedSni !== undefined &&
@@ -434,16 +475,19 @@ export class OpenShellRuntimeEngine {
       };
     }
 
-    if (
-      hostHeaderHostname !== undefined &&
-      hostHeaderHostname.length > 0 &&
-      hostHeaderHostname !== hostname
-    ) {
+    const hostHeaderMismatch =
+      hostAuthority !== undefined &&
+      (hostAuthority.invalid === true ||
+        hostAuthority.hostname !== hostname ||
+        (hostAuthority.port !== undefined && hostAuthority.port !== port));
+
+    if (hostHeaderMismatch) {
+      const actualAuthority = hostHeader?.trim() || "(empty)";
       emit(
         createRequestAuthorityMismatchFinding({
           context: this.deviceContext,
-          expectedHost: hostname,
-          actualHost: hostHeaderHostname,
+          expectedHost: `${hostname}:${port}`,
+          actualHost: actualAuthority,
           correlationUid: correlationId,
         }),
       );
@@ -454,7 +498,7 @@ export class OpenShellRuntimeEngine {
           statusId: 2,
           actionId: 2,
           dispositionId: 2,
-          message: `Outbound request denied: Host header '${hostHeaderHostname}' mismatches URL authority '${hostname}'`,
+          message: `Outbound request denied: Host header '${actualAuthority}' mismatches URL authority '${hostname}:${port}'`,
           statusDetail: "request_authority_mismatch",
           method,
           scheme,
@@ -1231,9 +1275,49 @@ export class OpenShellRuntimeEngine {
       workingHeaders.delete("tracestate");
     }
 
+    const allowPlaintext = bestEndpoints.every((e) => e.allowPlaintextCredentials);
+
+    // 11a. Federated OIDC plaintext HTTP guard (must respect allowPlaintextCredentials)
+    if (federatedMatch && scheme === "http" && !allowPlaintext) {
+      const msg =
+        "Federated OIDC credentials cannot be used over plaintext HTTP unless allowPlaintextCredentials is true";
+      emit(
+        createHttpActivityEvent({
+          context: this.deviceContext,
+          severityId: 4,
+          statusId: 2,
+          actionId: 2,
+          dispositionId: 2,
+          message: msg,
+          statusDetail: "credential_plaintext_denied",
+          method,
+          scheme,
+          hostname,
+          port,
+          path: normalizedPath,
+          resolvedSlots: allResolvedSecrets,
+          responseCode: 403,
+          firewallRuleName: policyName,
+          firewallRuleType: "credential-binding",
+          generation: ir.generation,
+          policyHash: ir.policyHash,
+          matchedPolicies,
+          correlationUid: correlationId,
+          requestSequence: nextSeq(),
+        }),
+      );
+      return {
+        response: jsonErrorResponse(403, "credential_plaintext_denied", msg),
+        allowed: false,
+        policyName,
+        matchedPolicies,
+        events,
+        correlationId,
+      };
+    }
+
     // 12. AWS SigV4 Proxy Re-Signing (when not handled by a federated binding)
     if (credentialSigning && !federatedMatch) {
-      const allowPlaintext = bestEndpoints.some((e) => e.allowPlaintextCredentials);
       if (scheme === "http" && !allowPlaintext) {
         const msg =
           "AWS SigV4 credentials cannot be signed over plaintext HTTP unless allowPlaintextCredentials is true";
@@ -1419,16 +1503,69 @@ export class OpenShellRuntimeEngine {
 
     let finalResponse = rawResponse;
 
-    // 15. Response-phase middlewares (SSE streams pass through unbuffered; binary fails closed when required; text is strictly bounded)
+    // 15. Response-phase middlewares (null-body safe, SSE unbuffered, missing CT inspected, explicit binary fails closed when required)
     if (hasMiddlewares) {
       const allFailOpen = matchingMiddlewares.every((mw) => mw.onError === "fail_open");
       const contentType = finalResponse.headers.get("content-type");
+      const isNullBody = NULL_BODY_STATUSES.has(finalResponse.status);
+      const isMissingContentType = contentType === null || contentType.trim().length === 0;
 
-      if (isSseResponse(contentType)) {
+      if (isNullBody) {
+        const respMw = runMiddlewares(matchingMiddlewares, hostname, "response", {
+          headers: finalResponse.headers,
+          bodyText: "",
+        });
+        if (respMw.blocked) {
+          emit(
+            createHttpActivityEvent({
+              context: this.deviceContext,
+              severityId: 3,
+              statusId: 2,
+              actionId: 2,
+              dispositionId: 2,
+              message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${respMw.reason ?? "middleware_blocked"}`,
+              statusDetail: respMw.reason ?? "middleware_blocked",
+              method,
+              scheme,
+              hostname,
+              port,
+              path: normalizedPath,
+              resolvedSlots: allResolvedSecrets,
+              responseCode: respMw.status,
+              firewallRuleName: policyName,
+              firewallRuleType: "middleware",
+              generation: ir.generation,
+              policyHash: ir.policyHash,
+              matchedPolicies,
+              httpEventKind: "middleware_invocation",
+              correlationUid: correlationId,
+              traceUid: traceId,
+              requestSequence: nextSeq(),
+            }),
+          );
+          return {
+            response: jsonErrorResponse(
+              respMw.status,
+              "middleware_blocked",
+              respMw.reason ?? "Response blocked by network middleware",
+            ),
+            allowed: false,
+            policyName,
+            matchedPolicies,
+            events,
+            correlationId,
+          };
+        }
+        finalResponse = new Response(null, {
+          status: finalResponse.status,
+          statusText: finalResponse.statusText,
+          headers: new Headers(respMw.headers),
+        });
+      } else if (isSseResponse(contentType)) {
         // Never buffer long-lived Server-Sent Events (SSE) streams such as LLM token streams.
-      } else if (!isInspectableTextResponse(contentType)) {
+      } else if (!isMissingContentType && !isInspectableTextResponse(contentType)) {
         if (!allFailOpen) {
-          const reason = `response content-type '${contentType ?? "(none)"}' cannot be inspected by fail_closed middleware`;
+          const reason = `response content-type '${contentType}' cannot be inspected by fail_closed middleware`;
           await finalResponse.body?.cancel().catch(() => {});
           emit(
             createHttpActivityEvent({
