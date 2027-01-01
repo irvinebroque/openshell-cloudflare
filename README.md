@@ -87,9 +87,9 @@ npm run build
 ### 2. Inspect an Existing OpenShell Policy
 
 ```bash
-./target/release/openshell-cf inspect examples/sre-agent/policy.yaml \
-  --provider examples/providers/aws.yaml \
-  --federated-credentials
+./target/release/openshell-cf inspect examples/github-readonly/policy.yaml \
+  --provider examples/providers/github.yaml \
+  --allow-vm-scoped-binaries
 ```
 
 `inspect` validates your policy using NVIDIA's upstream `openshell-policy-schema`, checks Cloudflare's 128-entry egress intercept budget, maps `--cpu`/`--memory` to `durable_object` instance tiers, and prints a full compatibility report (exiting `0` if compatible or `2` if blocked in `strict` mode).
@@ -97,12 +97,13 @@ npm run build
 ### 3. Compile to a Ready-to-Deploy Cloudflare Containers Project
 
 ```bash
-./target/release/openshell-cf compile examples/sre-agent/policy.yaml \
-  --provider examples/providers/aws.yaml \
-  --name sre-agent-sandbox \
+./target/release/openshell-cf compile examples/github-readonly/policy.yaml \
+  --provider examples/providers/github.yaml \
+  --allow-vm-scoped-binaries \
+  --name github-agent-sandbox \
   --cpu 1 --memory 4096 \
   --format \
-  -o ./out-sre
+  -o ./out-sandbox
 ```
 
 Every emitted `.ts` file is parsed and round-trip verified in-process by VoidZero's **`oxc_parser`** and **`oxc_codegen`** before hitting disk. Generated project layout:
@@ -125,7 +126,9 @@ Every emitted `.ts` file is parsed and round-trip verified in-process by VoidZer
 ./target/release/openshell-cf diff current-policy.yaml updated-policy.yaml
 
 # Emit canonical PolicyIR JSON directly (for CI or JSON hot-reload)
-./target/release/openshell-cf emit-ir examples/sre-agent/policy.yaml -p examples/providers/aws.yaml
+./target/release/openshell-cf emit-ir examples/github-readonly/policy.yaml \
+  -p examples/providers/github.yaml \
+  --allow-vm-scoped-binaries
 ```
 
 ---
@@ -153,7 +156,8 @@ export class SandboxDO extends DurableObject<Env> {
       ctx,
       ir: INITIAL_POLICY_IR,
       yamlCompiler,
-      providerYamls: [AWS_PROVIDER_YAML],
+      // Optional: OpenShell external API credential profiles (e.g. GitHub, OpenAI, Anthropic)
+      providerYamls: [GITHUB_PROVIDER_YAML],
       createOutboundBinding: (props) => ctx.exports.OutboundHandler({ props }),
     });
     ctx.blockConcurrencyWhile(() => this.controller.onDurableObjectWake());
