@@ -1,0 +1,21 @@
+{
+  "name": "@openshell/cloudflare-runtime",
+  "version": "0.1.0",
+  "description": "Zero-dependency, Web-Standard Cloudflare Workers runtime enforcing compiled NVIDIA OpenShell PolicyIR with OCSF v1.8.0 audit telemetry",
+  "license": "Apache-2.0",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

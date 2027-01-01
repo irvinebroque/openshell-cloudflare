@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "openshell-cf-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Single-binary Rust CLI for inspecting, compiling, and verifying NVIDIA OpenShell policies on Cloudflare Containers"
+
+[[bin]]
+name = "openshell-cf"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+openshell-cf-ir = { path = "../openshell-cf-ir" }
+oxc_allocator.workspace = true
+oxc_codegen.workspace = true
+oxc_parser.workspace = true
+oxc_span.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true

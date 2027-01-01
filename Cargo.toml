@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[workspace]
+resolver = "3"
+members = [
+  "crates/openshell-cf-ir",
+  "crates/openshell-cf-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository = "https://github.com/ai-openshell/openshell"
+
+[workspace.dependencies]
+# Upstream NVIDIA / ai-openshell canonical YAML policy parser & schema (zero drift!)
+openshell-policy-schema = { git = "https://github.com/ai-openshell/openshell.git", rev = "66bc6f56e4aaa73902925c3eb07178f7d7c55566" }
+
+# VoidZero Oxc Rust crates for in-process TypeScript AST verification & codegen
+oxc_allocator = "0.165.1"
+oxc_codegen = "0.165.1"
+oxc_parser = "0.165.1"
+oxc_span = "0.165.1"
+
+# Core utilities
+clap = { version = "4.5", features = ["derive"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+serde_yml = "0.0.12"
+sha2 = "0.10"
+thiserror = "2.0"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

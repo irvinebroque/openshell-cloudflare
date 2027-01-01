@@ -1,0 +1,366 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openshell.ai/schemas/cloudflare/policy-ir-v1.schema.json",
+  "title": "OpenShellCloudflarePolicyIR",
+  "description": "Canonical, validated, defaults-resolved intermediate representation (IR) shared between the Rust `openshell-cf` compiler and the `@openshell/cloudflare-runtime` Workers engine. Illegal or unsupported strict-mode states cannot be represented in this IR.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "irVersion",
+    "policyHash",
+    "generation",
+    "appName",
+    "compatibilityDate",
+    "mode",
+    "container",
+    "intercepts",
+    "endpoints",
+    "middlewares",
+    "credentials",
+    "secretsRequired",
+    "federatedCredentials",
+    "immutableStartup",
+    "compatibility"
+  ],
+  "properties": {
+    "irVersion": { "const": 1 },
+    "policyHash": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "generation": { "type": "integer", "minimum": 1 },
+    "appName": { "type": "string", "minLength": 1, "maxLength": 63 },
+    "compatibilityDate": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+    "mode": { "enum": ["strict", "best-effort"] },
+    "immutableStartup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["filesystem", "landlock", "process"],
+      "properties": {
+        "filesystem": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["includeWorkdir", "readOnly", "readWrite"],
+          "properties": {
+            "includeWorkdir": { "type": "boolean" },
+            "readOnly": { "type": "array", "items": { "type": "string", "pattern": "^/" }, "maxItems": 256 },
+            "readWrite": { "type": "array", "items": { "type": "string", "pattern": "^/.+" }, "maxItems": 256 }
+          }
+        },
+        "landlock": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["compatibility"],
+          "properties": {
+            "compatibility": { "enum": ["best_effort", "hard_requirement"] }
+          }
+        },
+        "process": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["runAsUser", "runAsGroup"],
+          "properties": {
+            "runAsUser": { "type": "string", "minLength": 1 },
+            "runAsGroup": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "container": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "schedulingPolicy",
+        "image",
+        "instance",
+        "enableInternet",
+        "sshEnabled",
+        "inactivityTimeoutMs",
+        "workdir",
+        "caTrustMode",
+        "trustEnv",
+        "placeholderEnv"
+      ],
+      "properties": {
+        "schedulingPolicy": { "const": "durable_object" },
+        "image": { "type": "string", "minLength": 1 },
+        "dockerfile": { "type": "string" },
+        "instance": {
+          "oneOf": [
+            { "enum": ["lite", "basic", "standard-1", "standard-2", "standard-3", "standard-4"] },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["vcpu", "memoryMib", "diskMb"],
+              "properties": {
+                "vcpu": { "type": "number", "minimum": 0.0625, "maximum": 8 },
+                "memoryMib": { "type": "integer", "minimum": 256, "maximum": 24576 },
+                "diskMb": { "type": "integer", "minimum": 2000, "maximum": 40000 }
+              }
+            }
+          ]
+        },
+        "enableInternet": { "const": false },
+        "sshEnabled": { "const": false },
+        "inactivityTimeoutMs": { "type": "integer", "minimum": 1, "maximum": 21600000 },
+        "workdir": { "type": "string", "pattern": "^/" },
+        "caTrustMode": { "enum": ["direct-wildcard", "merged-os-bundle"] },
+        "trustEnv": { "type": "object", "additionalProperties": { "type": "string" } },
+        "placeholderEnv": { "type": "object", "additionalProperties": { "type": "string" } }
+      }
+    },
+    "intercepts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "entriesUsed", "policyKeys"],
+        "properties": {
+          "kind": { "enum": ["http", "all-http", "https"] },
+          "target": { "type": "string" },
+          "entriesUsed": { "type": "integer", "minimum": 1, "maximum": 2 },
+          "policyKeys": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "endpoints": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "policyKey",
+          "policyName",
+          "ports",
+          "pathSelector",
+          "specificityScore",
+          "protocol",
+          "enforcement",
+          "allowEncodedSlash",
+          "forwardRequestId",
+          "forwardTraceContext",
+          "requestBodyCredentialRewrite",
+          "allowUninspectedCredentials",
+          "allowPlaintextCredentials",
+          "rules",
+          "denyRules",
+          "binaries"
+        ],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "policyKey": { "type": "string", "minLength": 1 },
+          "policyName": { "type": "string", "minLength": 1 },
+          "host": { "type": "string" },
+          "ports": { "type": "array", "items": { "type": "integer", "minimum": 1, "maximum": 65535 }, "minItems": 1 },
+          "pathSelector": { "type": "string" },
+          "specificityScore": { "type": "integer" },
+          "allowedIps": { "type": "array", "items": { "type": "string" } },
+          "protocol": { "enum": ["http-l4", "rest", "graphql", "mcp", "json-rpc", "sql"] },
+          "enforcement": { "enum": ["audit", "enforce"] },
+          "access": { "enum": ["read-only", "read-write", "full"] },
+          "allowEncodedSlash": { "type": "boolean" },
+          "forwardRequestId": { "type": "boolean" },
+          "forwardTraceContext": { "type": "boolean" },
+          "credentialBindingProvider": { "type": "string" },
+          "requestBodyCredentialRewrite": { "type": "boolean" },
+          "allowUninspectedCredentials": { "type": "boolean" },
+          "allowPlaintextCredentials": { "type": "boolean" },
+          "credentialSigning": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["mode", "service"],
+            "properties": {
+              "mode": { "enum": ["sigv4", "sigv4:body", "sigv4:no_body"] },
+              "service": { "type": "string", "minLength": 1 },
+              "region": { "type": "string" }
+            }
+          },
+          "graphql": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["persistedQueries", "persistedRegistry", "maxBodyBytes"],
+            "properties": {
+              "persistedQueries": { "enum": ["deny", "allow_registered"] },
+              "persistedRegistry": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["operationType", "fields"],
+                  "properties": {
+                    "operationType": { "enum": ["query", "mutation", "subscription"] },
+                    "operationName": { "type": "string" },
+                    "fields": { "type": "array", "items": { "type": "string" } }
+                  }
+                }
+              },
+              "maxBodyBytes": { "type": "integer", "minimum": 1 }
+            }
+          },
+          "mcp": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["versions", "maxBodyBytes", "strictToolNames", "allowAllKnownMcpMethods"],
+            "properties": {
+              "versions": {
+                "type": "array",
+                "items": { "enum": ["2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"] },
+                "minItems": 1
+              },
+              "maxBodyBytes": { "type": "integer", "minimum": 1 },
+              "strictToolNames": { "type": "boolean" },
+              "allowAllKnownMcpMethods": { "type": "boolean" }
+            }
+          },
+          "jsonRpcMaxBodyBytes": { "type": "integer", "minimum": 1 },
+          "rules": { "type": "array", "items": { "$ref": "#/$defs/l7Matcher" } },
+          "denyRules": { "type": "array", "items": { "$ref": "#/$defs/l7Matcher" } },
+          "binaries": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "middlewares": {
+      "type": "array",
+      "maxItems": 10,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["key", "name", "middleware", "order", "onError", "includeHosts", "excludeHosts", "config"],
+        "properties": {
+          "key": { "type": "string", "minLength": 1 },
+          "name": { "type": "string", "minLength": 1 },
+          "middleware": { "type": "string", "minLength": 1 },
+          "order": { "type": "integer" },
+          "onError": { "enum": ["fail_closed", "fail_open"] },
+          "includeHosts": { "type": "array", "items": { "type": "string" } },
+          "excludeHosts": { "type": "array", "items": { "type": "string" } },
+          "config": { "type": "object" }
+        }
+      }
+    },
+    "credentials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "providerId",
+          "credentialName",
+          "envVar",
+          "placeholder",
+          "authStyle",
+          "endpointless",
+          "boundEndpointIds",
+          "cloudflareSecretName"
+        ],
+        "properties": {
+          "providerId": { "type": "string", "minLength": 1 },
+          "credentialName": { "type": "string", "minLength": 1 },
+          "envVar": { "type": "string", "minLength": 1 },
+          "placeholder": { "type": "string", "minLength": 1 },
+          "aliasPlaceholder": { "type": "string" },
+          "authStyle": { "enum": ["basic", "bearer", "header", "query", "path", "path_subtree", "default_authorization"] },
+          "headerName": { "type": "string" },
+          "queryParam": { "type": "string" },
+          "pathTemplate": { "type": "string" },
+          "endpointless": { "type": "boolean" },
+          "boundEndpointIds": { "type": "array", "items": { "type": "string" } },
+          "cloudflareSecretName": { "type": "string", "minLength": 1 },
+          "federatedBinding": { "type": "string" },
+          "federatedProvider": { "enum": ["aws", "google-cloud", "anthropic", "openai"] }
+        }
+      }
+    },
+    "secretsRequired": { "type": "array", "items": { "type": "string" } },
+    "federatedCredentials": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["binding", "provider", "sourceProviderId", "note"],
+        "properties": {
+          "binding": { "type": "string", "minLength": 1 },
+          "provider": { "enum": ["aws", "google-cloud", "anthropic", "openai"] },
+          "sourceProviderId": { "type": "string", "minLength": 1 },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["compatible", "summary", "interceptBudget", "findings"],
+      "properties": {
+        "compatible": { "type": "boolean" },
+        "summary": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["native", "degraded", "unsupported"],
+          "properties": {
+            "native": { "type": "integer", "minimum": 0 },
+            "degraded": { "type": "integer", "minimum": 0 },
+            "unsupported": { "type": "integer", "minimum": 0 }
+          }
+        },
+        "interceptBudget": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["strategy", "usedEntries", "maxEntries"],
+          "properties": {
+            "strategy": { "enum": ["exact", "wildcard"] },
+            "usedEntries": { "type": "integer", "minimum": 0 },
+            "maxEntries": { "const": 128 }
+          }
+        },
+        "findings": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "tier", "feature", "policyPath", "summary", "cloudflareMechanism"],
+            "properties": {
+              "id": { "type": "string" },
+              "tier": { "enum": ["native", "degraded", "unsupported"] },
+              "feature": { "type": "string" },
+              "policyPath": { "type": "string" },
+              "summary": { "type": "string" },
+              "cloudflareMechanism": { "type": "string" },
+              "remediation": { "type": "string" }
+            }
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "stringOrAny": {
+      "oneOf": [
+        { "type": "string" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["any"],
+          "properties": {
+            "any": { "type": "array", "items": { "type": "string" }, "minItems": 1 }
+          }
+        }
+      ]
+    },
+    "l7Matcher": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "method": { "type": "string" },
+        "path": { "type": "string" },
+        "command": { "type": "string" },
+        "query": {
+          "type": "object",
+          "additionalProperties": { "$ref": "#/$defs/stringOrAny" }
+        },
+        "operationType": { "enum": ["query", "mutation", "subscription", "*"] },
+        "operationName": { "type": "string" },
+        "fields": { "type": "array", "items": { "type": "string" } },
+        "tool": { "$ref": "#/$defs/stringOrAny" },
+        "params": { "type": "object" }
+      }
+    }
+  }
+}

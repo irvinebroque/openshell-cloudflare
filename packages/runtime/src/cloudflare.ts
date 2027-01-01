@@ -1,0 +1,885 @@
+// SPDX-License-Identifier: Apache-2.0
+
+/**
+ * Cloudflare Workers (`WorkerEntrypoint`) and Durable Object Container
+ * (`DurableObject`) controllers consuming compiled `PolicyIR`.
+ *
+ * Uses clean structural TypeScript types with zero runtime import of
+ * `cloudflare:workers` or Node.js built-ins.
+ */
+
+import type { SecretResolver } from "./credentials.js";
+import {
+  OpenShellRuntimeEngine,
+  type FederatedFetcher,
+  type OutboundDecisionResult,
+} from "./engine.js";
+import {
+  assertValidPolicyIR,
+  type CloudflareCustomResources,
+  type CloudflareInstanceType,
+  type ImmutableStartupIr,
+  type PolicyIR,
+} from "./ir.js";
+import { isIpLiteral } from "./match.js";
+import {
+  createConfigStateChangeEvent,
+  createLandlockUnavailableFinding,
+  formatOcsfShorthand,
+  type OcsfDeviceContext,
+  type OcsfEvent,
+} from "./ocsf.js";
+
+export const MAX_CLOUDFLARE_INTERCEPT_ENTRIES = 128;
+const POLICY_STORAGE_KEY = "openshell:policy_ir";
+const SNAPSHOTS_STORAGE_KEY = "openshell:snapshots";
+const DEFAULT_MAX_LOG_EVENTS = 1000;
+
+// ---------------------------------------------------------------------------
+// 1. Structural Cloudflare Workers & Container Interfaces
+// ---------------------------------------------------------------------------
+
+export interface FetcherLike {
+  fetch(request: Request | string, init?: RequestInit): Promise<Response>;
+  connect?(address: string): unknown;
+}
+
+export interface ExecProcessLike {
+  readonly stdin: WritableStream<Uint8Array> | null;
+  readonly stdout: ReadableStream<Uint8Array> | null;
+  readonly stderr: ReadableStream<Uint8Array> | null;
+  readonly pid: number;
+  readonly isPty: boolean;
+  readonly exitCode: Promise<number>;
+  output(): Promise<{ stdout: ArrayBuffer; stderr: ArrayBuffer; exitCode: number }>;
+  kill(signal?: number): void;
+  resize(cols: number, rows: number): void;
+}
+
+export interface ContainerExecOptionsLike {
+  stdin?: ReadableStream<Uint8Array> | "pipe";
+  stdout?: "pipe" | "ignore";
+  stderr?: "pipe" | "ignore" | "combined";
+  cwd?: string;
+  env?: Record<string, string>;
+  user?: string;
+  signal?: AbortSignal;
+  pty?: boolean | { cols?: number; rows?: number };
+}
+
+export type ContainerStartupOptionsLike = {
+  entrypoint?: string[];
+  enableInternet?: boolean;
+  env?: Record<string, string>;
+  instance?: CloudflareInstanceType | CloudflareCustomResources;
+  labels?: Record<string, string>;
+} & (
+  | { image: string; containerSnapshot?: never }
+  | { image?: never; containerSnapshot: { id: string } }
+  | { image?: undefined; containerSnapshot?: undefined }
+);
+
+export interface ContainerSnapshotLike {
+  id: string;
+  size: number;
+  name?: string;
+}
+
+export interface ContainerInfoLike {
+  image: string;
+  labels: Record<string, string>;
+}
+
+export interface ContainerBinding {
+  readonly running: boolean;
+  readonly images?: Record<string, string>;
+  start(options?: ContainerStartupOptionsLike): void;
+  inspect(): Promise<ContainerInfoLike | null>;
+  exec(cmd: string[], options?: ContainerExecOptionsLike): Promise<ExecProcessLike>;
+  snapshotContainer(options?: { name?: string }): Promise<ContainerSnapshotLike>;
+  destroy(error?: unknown): Promise<void>;
+  signal(signo: number): void;
+  setInactivityTimeout(durationMs: number | bigint): Promise<void>;
+  getTcpPort(port: number): FetcherLike;
+  monitor(): Promise<void>;
+  interceptOutboundHttp(addr: string, binding: FetcherLike): Promise<void>;
+  interceptAllOutboundHttp(binding: FetcherLike): Promise<void>;
+  interceptOutboundHttps(addr: string, binding: FetcherLike): Promise<void>;
+}
+
+export interface DurableObjectStorageLike {
+  get<T = unknown>(key: string): Promise<T | undefined>;
+  put<T = unknown>(key: string, value: T): Promise<void>;
+  delete(key: string): Promise<boolean | void>;
+}
+
+export interface DurableObjectIdLike {
+  toString(): string;
+  name?: string;
+}
+
+export interface DurableObjectStateLike {
+  readonly id: DurableObjectIdLike;
+  readonly storage: DurableObjectStorageLike;
+  readonly container?: ContainerBinding;
+  blockConcurrencyWhile<T>(callback: () => Promise<T>): Promise<T>;
+  waitUntil?(promise: Promise<unknown>): void;
+  readonly exports?: Record<string, (options?: { props?: unknown }) => FetcherLike>;
+}
+
+export type WorkerEnvLike = Record<string, unknown>;
+
+export interface WorkerEntrypointBase<Env extends WorkerEnvLike = WorkerEnvLike, Props = unknown> {
+  readonly env: Env;
+  readonly ctx: {
+    readonly props: Props;
+    waitUntil?(promise: Promise<unknown>): void;
+  };
+  fetch(request: Request): Promise<Response>;
+}
+
+export interface DurableObjectBase<Env extends WorkerEnvLike = WorkerEnvLike> {
+  readonly env: Env;
+  readonly ctx: DurableObjectStateLike;
+  fetch?(request: Request): Promise<Response>;
+}
+
+// ---------------------------------------------------------------------------
+// 2. OpenShellOutboundController & Handler Factory (`WorkerEntrypoint`)
+// ---------------------------------------------------------------------------
+
+export interface OutboundControllerProps {
+  ir: PolicyIR;
+  sandboxId: string;
+  sandboxName: string;
+  hostname?: string;
+  allowVmScopedBinaries?: boolean;
+  expectedSniHost?: string;
+}
+
+export interface OpenShellOutboundControllerOptions {
+  env: WorkerEnvLike;
+  props: OutboundControllerProps;
+  getPolicyIR?: () => PolicyIR | null | undefined | Promise<PolicyIR | null | undefined>;
+  resolveSecret?: SecretResolver;
+  federatedFetchers?: Record<string, FederatedFetcher>;
+  upstreamFetch?: typeof fetch;
+  onEvent?: (event: OcsfEvent) => void;
+}
+
+function isSecretsStoreBinding(value: unknown): value is { get(): Promise<string | null> } {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "get" in value &&
+    typeof (value as { get?: unknown }).get === "function"
+  );
+}
+
+function isFetcherBinding(value: unknown): value is FetcherLike {
+  return (
+    value !== null &&
+    typeof value === "object" &&
+    "fetch" in value &&
+    typeof (value as { fetch?: unknown }).fetch === "function"
+  );
+}
+
+function createEnvSecretResolver(env: WorkerEnvLike): SecretResolver {
+  return async (secretName: string): Promise<string | undefined> => {
+    const raw = env[secretName];
+    if (typeof raw === "string") {
+      return raw;
+    }
+    if (isSecretsStoreBinding(raw)) {
+      const val = await raw.get();
+      return val ?? undefined;
+    }
+    return undefined;
+  };
+}
+
+function extractEnvFederatedFetchers(env: WorkerEnvLike): Record<string, FederatedFetcher> {
+  const fetchers: Record<string, FederatedFetcher> = {};
+  for (const [key, value] of Object.entries(env)) {
+    if (isFetcherBinding(value)) {
+      fetchers[key] = (req: Request) => value.fetch(req);
+    }
+  }
+  return fetchers;
+}
+
+/**
+ * Wraps `OpenShellRuntimeEngine` for a Cloudflare `WorkerEntrypoint.fetch(request)`.
+ */
+export class OpenShellOutboundController {
+  private readonly engine: OpenShellRuntimeEngine;
+  private readonly getPolicyIR?: OpenShellOutboundControllerOptions["getPolicyIR"];
+
+  constructor(options: OpenShellOutboundControllerOptions) {
+    this.getPolicyIR = options.getPolicyIR;
+    this.engine = new OpenShellRuntimeEngine({
+      ir: options.props.ir,
+      sandboxId: options.props.sandboxId,
+      sandboxName: options.props.sandboxName,
+      hostname: options.props.hostname,
+      allowVmScopedBinaries: options.props.allowVmScopedBinaries,
+      expectedSniHost: options.props.expectedSniHost,
+      resolveSecret: options.resolveSecret ?? createEnvSecretResolver(options.env),
+      federatedFetchers: options.federatedFetchers ?? extractEnvFederatedFetchers(options.env),
+      upstreamFetch: options.upstreamFetch,
+      onEvent: options.onEvent,
+    });
+  }
+
+  private async syncLiveIR(): Promise<void> {
+    if (!this.getPolicyIR) {
+      return;
+    }
+    const latest = await this.getPolicyIR();
+    if (!latest) {
+      return;
+    }
+    const current = this.engine.getPolicyIR();
+    if (latest.generation > current.generation || latest.policyHash !== current.policyHash) {
+      this.engine.updatePolicyIR(latest);
+    }
+  }
+
+  async handleRequest(
+    request: Request,
+    options?: { expectedSniHost?: string },
+  ): Promise<OutboundDecisionResult> {
+    await this.syncLiveIR();
+    return this.engine.handleRequest(request, options);
+  }
+
+  async fetch(request: Request, options?: { expectedSniHost?: string }): Promise<Response> {
+    const result = await this.handleRequest(request, options);
+    return result.response;
+  }
+}
+
+export interface OpenShellOutboundHandler extends FetcherLike {
+  readonly controller: OpenShellOutboundController;
+  handleRequest(
+    request: Request,
+    options?: { expectedSniHost?: string },
+  ): Promise<OutboundDecisionResult>;
+}
+
+/**
+ * Convenience helper producing a `FetcherLike` outbound handler backed by
+ * `OpenShellOutboundController` for `WorkerEntrypoint.fetch(request)`.
+ */
+export function createOpenShellOutboundHandler(
+  options: OpenShellOutboundControllerOptions,
+): OpenShellOutboundHandler {
+  const controller = new OpenShellOutboundController(options);
+  return {
+    controller,
+    handleRequest: (request, opts) => controller.handleRequest(request, opts),
+    fetch: (request, init) => {
+      const req = typeof request === "string" ? new Request(request, init) : request;
+      return controller.fetch(req);
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 3. Startup-Immutable Diff Validator & OpenShellSandboxController (`DurableObject`)
+// ---------------------------------------------------------------------------
+
+export interface ImmutableStartupViolation {
+  code: "immutable_filesystem" | "immutable_landlock" | "immutable_process";
+  path: "filesystem" | "landlock" | "process";
+  message: string;
+}
+
+function stableJson(value: unknown): string {
+  if (value === null || value === undefined) {
+    return "null";
+  }
+  if (typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((v) => stableJson(v)).join(",")}]`;
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).toSorted();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableJson(obj[k])}`).join(",")}}`;
+}
+
+/**
+ * Validate that startup-immutable sections (`filesystem`, `landlock`, `process`)
+ * have not changed during a live policy hot reload.
+ */
+export function validateImmutableStartupDiff(
+  current: ImmutableStartupIr,
+  candidate: ImmutableStartupIr,
+): ImmutableStartupViolation[] {
+  const violations: ImmutableStartupViolation[] = [];
+  if (stableJson(current.filesystem) !== stableJson(candidate.filesystem)) {
+    violations.push({
+      code: "immutable_filesystem",
+      path: "filesystem",
+      message: "filesystem policy is startup-immutable and cannot be modified via hot reload",
+    });
+  }
+  if (stableJson(current.landlock) !== stableJson(candidate.landlock)) {
+    violations.push({
+      code: "immutable_landlock",
+      path: "landlock",
+      message: "landlock compatibility is startup-immutable and cannot be modified via hot reload",
+    });
+  }
+  if (stableJson(current.process) !== stableJson(candidate.process)) {
+    violations.push({
+      code: "immutable_process",
+      path: "process",
+      message: "process identity is startup-immutable and cannot be modified via hot reload",
+    });
+  }
+  return violations;
+}
+
+export interface CustomInterceptSpec {
+  kind: "http" | "all-http" | "https";
+  target?: string;
+  binding: FetcherLike;
+  entriesUsed?: number;
+}
+
+export interface EnsureStartedOptions {
+  customIntercepts?: CustomInterceptSpec[];
+  containerSnapshot?: { id: string };
+  image?: string;
+  entrypoint?: string[];
+  extraEnv?: Record<string, string>;
+  labels?: Record<string, string>;
+}
+
+export interface HotReloadResult {
+  ok: boolean;
+  ir: PolicyIR;
+  violations: ImmutableStartupViolation[];
+  event: OcsfEvent;
+}
+
+export interface OpenShellSandboxControllerOptions {
+  ctx: DurableObjectStateLike;
+  ir: PolicyIR;
+  sandboxName?: string;
+  hostname?: string;
+  createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  onEvent?: (event: OcsfEvent) => void;
+  maxLogEvents?: number;
+  allowVmScopedBinaries?: boolean;
+}
+
+function estimateInterceptEntries(spec: {
+  kind: "http" | "all-http" | "https";
+  target?: string;
+  entriesUsed?: number;
+}): number {
+  if (spec.entriesUsed !== undefined && spec.entriesUsed > 0) {
+    return spec.entriesUsed;
+  }
+  if (spec.kind === "all-http") {
+    return 2;
+  }
+  const target = (spec.target ?? "*").trim();
+  const slashIdx = target.indexOf("/");
+  const bare = slashIdx === -1 ? target : target.slice(0, slashIdx);
+  return isIpLiteral(bare) ? 1 : 2;
+}
+
+function interceptKey(kind: "http" | "all-http" | "https", target?: string): string {
+  return `${kind}:${target ?? "*"}`;
+}
+
+/**
+ * Durable Object controller managing a Cloudflare Container under `PolicyIR`:
+ * - First-match intercept ordering (`customIntercepts` before `ir.intercepts`, <= 128 entries)
+ * - Fail-closed `start({ enableInternet: false })` with trust & placeholder env
+ * - `onDurableObjectWake()` restoring `setInactivityTimeout()` & persisted `PolicyIR`
+ * - `exec()` auto-injecting `trustEnv` + `placeholderEnv`
+ * - `hotReloadPolicy()` verifying `immutableStartup` + emitting OCSF `5019`
+ * - `/_openshell/{status,policy,logs,exec,snapshot}` control routes
+ */
+export class OpenShellSandboxController {
+  private readonly ctx: DurableObjectStateLike;
+  private readonly sandboxId: string;
+  private readonly sandboxName: string;
+  private readonly deviceContext: OcsfDeviceContext;
+  private readonly createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  private readonly onEvent?: (event: OcsfEvent) => void;
+  private readonly maxLogEvents: number;
+  private readonly allowVmScopedBinaries: boolean;
+
+  private activeIr: PolicyIR;
+  private readonly logs: OcsfEvent[] = [];
+  private readonly registeredIntercepts = new Map<string, number>();
+
+  constructor(options: OpenShellSandboxControllerOptions) {
+    assertValidPolicyIR(options.ir);
+    this.ctx = options.ctx;
+    this.activeIr = options.ir;
+    this.sandboxId = options.ctx.id.toString();
+    this.sandboxName = options.sandboxName ?? options.ctx.id.name ?? options.ir.appName;
+    this.deviceContext = {
+      sandboxId: this.sandboxId,
+      sandboxName: this.sandboxName,
+      hostname: options.hostname,
+    };
+    this.createOutboundBinding = options.createOutboundBinding;
+    this.onEvent = options.onEvent;
+    this.maxLogEvents = options.maxLogEvents ?? DEFAULT_MAX_LOG_EVENTS;
+    this.allowVmScopedBinaries = options.allowVmScopedBinaries ?? true;
+  }
+
+  getActivePolicyIR(): PolicyIR {
+    return this.activeIr;
+  }
+
+  getLogs(limit?: number): OcsfEvent[] {
+    return limit !== undefined && limit >= 0 ? this.logs.slice(-limit) : [...this.logs];
+  }
+
+  recordEvent(event: OcsfEvent): void {
+    this.logs.push(event);
+    if (this.logs.length > this.maxLogEvents) {
+      this.logs.splice(0, this.logs.length - this.maxLogEvents);
+    }
+    this.onEvent?.(event);
+  }
+
+  getInterceptEntriesUsed(): number {
+    let total = 0;
+    for (const count of this.registeredIntercepts.values()) {
+      total += count;
+    }
+    return total;
+  }
+
+  private getContainerOrThrow(): ContainerBinding {
+    if (!this.ctx.container) {
+      throw new Error("Durable Object context does not have an attached ctx.container binding");
+    }
+    return this.ctx.container;
+  }
+
+  private buildOutboundProps(): OutboundControllerProps {
+    return {
+      ir: this.activeIr,
+      sandboxId: this.sandboxId,
+      sandboxName: this.sandboxName,
+      hostname: this.deviceContext.hostname,
+      allowVmScopedBinaries: this.allowVmScopedBinaries,
+    };
+  }
+
+  private buildMergedEnv(extra?: Record<string, string>): Record<string, string> {
+    const placeholderEnv: Record<string, string> = { ...this.activeIr.container.placeholderEnv };
+    for (const cred of this.activeIr.credentials) {
+      placeholderEnv[cred.envVar] = cred.aliasPlaceholder ?? cred.placeholder;
+    }
+    return { ...this.activeIr.container.trustEnv, ...placeholderEnv, ...extra };
+  }
+
+  private async registerIntercepts(
+    container: ContainerBinding,
+    customIntercepts: CustomInterceptSpec[] = [],
+  ): Promise<void> {
+    const outboundBinding = this.createOutboundBinding(this.buildOutboundProps());
+    const planned = new Map<string, number>(this.registeredIntercepts);
+    for (const custom of customIntercepts) {
+      const k = interceptKey(custom.kind, custom.target);
+      if (!planned.has(k)) {
+        planned.set(k, estimateInterceptEntries(custom));
+      }
+    }
+    for (const entry of this.activeIr.intercepts) {
+      const k = interceptKey(entry.kind, entry.target);
+      if (!planned.has(k)) {
+        planned.set(k, estimateInterceptEntries(entry));
+      }
+    }
+
+    let projected = 0;
+    for (const count of planned.values()) {
+      projected += count;
+    }
+    if (projected > MAX_CLOUDFLARE_INTERCEPT_ENTRIES) {
+      throw new Error(
+        `Intercept registration requires ${projected} entries, exceeding Cloudflare's ${MAX_CLOUDFLARE_INTERCEPT_ENTRIES}-entry container limit`,
+      );
+    }
+
+    // Strict first-match ordering: custom intercepts first, then PolicyIR intercepts.
+    const steps: Array<() => Promise<void>> = [
+      ...customIntercepts.map(
+        (custom) => () =>
+          this.applyIntercept(
+            container,
+            custom.kind,
+            custom.target,
+            custom.binding,
+            estimateInterceptEntries(custom),
+          ),
+      ),
+      ...this.activeIr.intercepts.map(
+        (entry) => () =>
+          this.applyIntercept(
+            container,
+            entry.kind,
+            entry.target,
+            outboundBinding,
+            estimateInterceptEntries(entry),
+          ),
+      ),
+    ];
+
+    await steps.reduce<Promise<void>>((chain, run) => chain.then(run), Promise.resolve());
+  }
+
+  private async applyIntercept(
+    container: ContainerBinding,
+    kind: "http" | "all-http" | "https",
+    target: string | undefined,
+    binding: FetcherLike,
+    entriesUsed: number,
+  ): Promise<void> {
+    if (kind === "all-http") {
+      await container.interceptAllOutboundHttp(binding);
+    } else if (kind === "http") {
+      await container.interceptOutboundHttp(target ?? "*", binding);
+    } else {
+      await container.interceptOutboundHttps(target ?? "*", binding);
+    }
+    const k = interceptKey(kind, target);
+    if (!this.registeredIntercepts.has(k)) {
+      this.registeredIntercepts.set(k, entriesUsed);
+    }
+  }
+
+  async ensureStarted(opts?: EnsureStartedOptions): Promise<void> {
+    const container = this.getContainerOrThrow();
+    if (container.running) {
+      return;
+    }
+
+    this.registeredIntercepts.clear();
+    await this.registerIntercepts(container, opts?.customIntercepts);
+
+    const resolvedImage =
+      opts?.image ??
+      (container.images && this.activeIr.container.image in container.images
+        ? container.images[this.activeIr.container.image]
+        : undefined) ??
+      this.activeIr.container.image;
+
+    const baseOpts = {
+      enableInternet: false as const,
+      env: this.buildMergedEnv(opts?.extraEnv),
+      instance: this.activeIr.container.instance,
+      ...(opts?.entrypoint ? { entrypoint: opts.entrypoint } : {}),
+      ...(opts?.labels ? { labels: opts.labels } : {}),
+    };
+
+    if (opts?.containerSnapshot) {
+      container.start({ ...baseOpts, containerSnapshot: opts.containerSnapshot });
+    } else {
+      container.start({ ...baseOpts, image: resolvedImage });
+    }
+
+    await container.setInactivityTimeout(this.activeIr.container.inactivityTimeoutMs);
+
+    this.recordEvent(
+      createConfigStateChangeEvent({
+        context: this.deviceContext,
+        state: "enabled",
+        stateId: 2,
+        message: `OpenShell sandbox started with policy generation ${this.activeIr.generation}`,
+        activeGeneration: this.activeIr.generation,
+        policyHash: this.activeIr.policyHash,
+      }),
+    );
+
+    const landlockDegraded = this.activeIr.compatibility.findings.some(
+      (f) =>
+        f.tier === "degraded" &&
+        (f.id.includes("landlock") ||
+          f.policyPath.startsWith("landlock") ||
+          f.feature.toLowerCase().includes("landlock")),
+    );
+    if (landlockDegraded) {
+      this.recordEvent(
+        createLandlockUnavailableFinding({
+          context: this.deviceContext,
+          reason:
+            "Cloudflare Containers use Firecracker microVM isolation instead of Linux Landlock inside the guest",
+        }),
+      );
+    }
+  }
+
+  async onDurableObjectWake(): Promise<void> {
+    await this.ctx.blockConcurrencyWhile(async () => {
+      const persisted = await this.ctx.storage.get<PolicyIR>(POLICY_STORAGE_KEY);
+      if (persisted !== undefined) {
+        assertValidPolicyIR(persisted);
+        if (persisted.generation >= this.activeIr.generation) {
+          this.activeIr = persisted;
+        }
+      }
+      if (this.ctx.container?.running) {
+        await this.ctx.container.setInactivityTimeout(this.activeIr.container.inactivityTimeoutMs);
+      }
+    });
+  }
+
+  async exec(cmd: string[], opts?: ContainerExecOptionsLike): Promise<ExecProcessLike> {
+    const container = this.getContainerOrThrow();
+    if (!container.running) {
+      throw new Error("Cannot exec(): container is not running (call ensureStarted() first)");
+    }
+    return container.exec(cmd, { ...opts, env: this.buildMergedEnv(opts?.env) });
+  }
+
+  async hotReloadPolicy(candidateIr: PolicyIR): Promise<HotReloadResult> {
+    assertValidPolicyIR(candidateIr);
+    const violations = validateImmutableStartupDiff(
+      this.activeIr.immutableStartup,
+      candidateIr.immutableStartup,
+    );
+
+    if (violations.length > 0) {
+      const event = createConfigStateChangeEvent({
+        context: this.deviceContext,
+        state: "retained_last_valid",
+        stateId: 99,
+        severityId: 3,
+        statusId: 2,
+        message: `Policy hot reload rejected (${violations.length} violation(s)); retained generation ${this.activeIr.generation}`,
+        statusDetail: violations.map((v) => v.code).join(","),
+        activeGeneration: this.activeIr.generation,
+        policyHash: this.activeIr.policyHash,
+        candidatePolicyHash: candidateIr.policyHash,
+        extraUnmapped: { violations },
+      });
+      this.recordEvent(event);
+      return { ok: false, ir: this.activeIr, violations, event };
+    }
+
+    const nextIr: PolicyIR = {
+      ...candidateIr,
+      generation: Math.max(this.activeIr.generation + 1, candidateIr.generation),
+    };
+    const prevIr = this.activeIr;
+    this.activeIr = nextIr;
+
+    if (this.ctx.container?.running) {
+      try {
+        await this.registerIntercepts(this.ctx.container);
+      } catch (err) {
+        this.activeIr = prevIr;
+        throw err;
+      }
+    }
+
+    await this.ctx.storage.put(POLICY_STORAGE_KEY, nextIr);
+
+    const event = createConfigStateChangeEvent({
+      context: this.deviceContext,
+      state: "enabled",
+      stateId: 2,
+      severityId: 1,
+      statusId: 1,
+      message: `Policy hot-reloaded to generation ${nextIr.generation}`,
+      activeGeneration: nextIr.generation,
+      policyHash: nextIr.policyHash,
+    });
+    this.recordEvent(event);
+    return { ok: true, ir: nextIr, violations: [], event };
+  }
+
+  async handleControlRequest(request: Request): Promise<Response> {
+    const url = new URL(request.url);
+    const method = request.method.toUpperCase();
+    const path = url.pathname;
+
+    if (path === "/_openshell/status" && method === "GET") {
+      const container = this.ctx.container;
+      return Response.json({
+        sandboxId: this.sandboxId,
+        sandboxName: this.sandboxName,
+        running: Boolean(container?.running),
+        generation: this.activeIr.generation,
+        policyHash: this.activeIr.policyHash,
+        inactivityTimeoutMs: this.activeIr.container.inactivityTimeoutMs,
+        interceptEntriesUsed: this.getInterceptEntriesUsed(),
+        interceptEntriesMax: MAX_CLOUDFLARE_INTERCEPT_ENTRIES,
+        logCount: this.logs.length,
+        containerInfo: container ? await container.inspect() : null,
+      });
+    }
+
+    if (path === "/_openshell/policy" && method === "GET") {
+      return Response.json({
+        generation: this.activeIr.generation,
+        policyHash: this.activeIr.policyHash,
+        ir: this.activeIr,
+      });
+    }
+
+    if (path === "/_openshell/policy" && method === "POST") {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json(
+          { error: "invalid_json", message: "Request body must be valid JSON" },
+          { status: 400 },
+        );
+      }
+
+      const candidate =
+        body !== null && typeof body === "object" && "ir" in body
+          ? (body as { ir: unknown }).ir
+          : body;
+      try {
+        assertValidPolicyIR(candidate);
+      } catch (err) {
+        return Response.json(
+          {
+            error: "invalid_policy_ir",
+            message: err instanceof Error ? err.message : "Invalid PolicyIR payload",
+          },
+          { status: 400 },
+        );
+      }
+
+      const res = await this.hotReloadPolicy(candidate);
+      if (!res.ok) {
+        return Response.json(
+          {
+            ok: false,
+            generation: res.ir.generation,
+            policyHash: res.ir.policyHash,
+            violations: res.violations,
+          },
+          { status: 409 },
+        );
+      }
+      return Response.json({
+        ok: true,
+        generation: res.ir.generation,
+        policyHash: res.ir.policyHash,
+      });
+    }
+
+    if (path === "/_openshell/logs" && method === "GET") {
+      const limitParam = url.searchParams.get("limit");
+      const limit =
+        limitParam !== null && limitParam.length > 0 && Number.isInteger(Number(limitParam))
+          ? Math.max(0, Number(limitParam))
+          : undefined;
+      const format = url.searchParams.get("format") ?? "json";
+      const items = this.getLogs(limit);
+
+      if (format === "jsonl") {
+        const lines = items.map((e) => JSON.stringify(e)).join("\n");
+        return new Response(lines.length > 0 ? `${lines}\n` : "", {
+          status: 200,
+          headers: { "content-type": "application/x-ndjson; charset=utf-8" },
+        });
+      }
+      if (format === "shorthand") {
+        const lines = items.map((e) => formatOcsfShorthand(e)).join("\n");
+        return new Response(lines.length > 0 ? `${lines}\n` : "", {
+          status: 200,
+          headers: { "content-type": "text/plain; charset=utf-8" },
+        });
+      }
+      return Response.json({ events: items });
+    }
+
+    if (path === "/_openshell/exec" && method === "POST") {
+      let body: unknown;
+      try {
+        body = await request.json();
+      } catch {
+        return Response.json(
+          { error: "invalid_json", message: "Request body must be valid JSON" },
+          { status: 400 },
+        );
+      }
+      if (
+        body === null ||
+        typeof body !== "object" ||
+        !Array.isArray((body as { cmd?: unknown }).cmd) ||
+        (body as { cmd: unknown[] }).cmd.length === 0 ||
+        !(body as { cmd: unknown[] }).cmd.every((c) => typeof c === "string")
+      ) {
+        return Response.json(
+          {
+            error: "invalid_exec_request",
+            message: "Expected { cmd: string[], cwd?, env?, user? }",
+          },
+          { status: 400 },
+        );
+      }
+      const payload = body as {
+        cmd: string[];
+        cwd?: string;
+        env?: Record<string, string>;
+        user?: string;
+      };
+      const proc = await this.exec(payload.cmd, {
+        cwd: payload.cwd,
+        env: payload.env,
+        user: payload.user,
+      });
+      const out = await proc.output();
+      const decoder = new TextDecoder("utf-8", { fatal: false });
+      return Response.json({
+        pid: proc.pid,
+        exitCode: out.exitCode,
+        stdout: decoder.decode(out.stdout),
+        stderr: decoder.decode(out.stderr),
+      });
+    }
+
+    if (path === "/_openshell/snapshot" && method === "POST") {
+      const container = this.getContainerOrThrow();
+      let name: string | undefined;
+      try {
+        const text = await request.text();
+        if (text.trim().length > 0) {
+          const parsed = JSON.parse(text) as { name?: unknown };
+          if (typeof parsed.name === "string" && parsed.name.length > 0) {
+            name = parsed.name;
+          }
+        }
+      } catch {
+        return Response.json(
+          { error: "invalid_json", message: "Request body must be valid JSON" },
+          { status: 400 },
+        );
+      }
+      const snapshot = await container.snapshotContainer(name ? { name } : undefined);
+      const existing =
+        (await this.ctx.storage.get<ContainerSnapshotLike[]>(SNAPSHOTS_STORAGE_KEY)) ?? [];
+      existing.push(snapshot);
+      await this.ctx.storage.put(SNAPSHOTS_STORAGE_KEY, existing);
+      return Response.json({ snapshot });
+    }
+
+    return Response.json(
+      { error: "not_found", message: `Unknown control endpoint: ${method} ${path}` },
+      { status: 404 },
+    );
+  }
+}

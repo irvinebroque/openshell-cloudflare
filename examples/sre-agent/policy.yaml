@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: Apache-2.0
+
+# Example 2: Realistic SRE Incident-Response Agent Policy
+# Demonstrates REST, GraphQL, MCP 2025-11-25, AWS SigV4 credential_binding,
+# and built-in content-guard middleware running natively on Cloudflare Containers.
+version: 1
+
+filesystem_policy:
+  include_workdir: true
+  read_only: [/bin, /usr, /lib, /etc, /app, /var/log]
+  read_write: [/workspace, /tmp, /dev/null]
+
+landlock:
+  compatibility: best_effort
+
+process:
+  run_as_user: sandbox
+  run_as_group: sandbox
+
+network_middlewares:
+  content-guard:
+    name: SRE secret redaction guard
+    middleware: openshell/regex
+    order: 10
+    on_error: fail_closed
+    config:
+      mode: redact
+      terms:
+        - prod-db-master-password
+        - internal-runbook-secret
+      replacement: "[REDACTED]"
+    endpoints:
+      include:
+        - api.pagerduty.com
+        - "**.amazonaws.com"
+
+network_policies:
+  pagerduty_readonly:
+    name: pagerduty-incidents
+    endpoints:
+      - host: api.pagerduty.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        forward_request_id: true
+        rules:
+          - allow:
+              method: GET
+              path: /incidents/**
+          - allow:
+              method: GET
+              path: /services/**
+        deny_rules:
+          - method: DELETE
+            path: /**
+    binaries:
+      - path: "/**"
+
+  bedrock_inference:
+    name: aws-bedrock-sigv4
+    endpoints:
+      - host: bedrock-runtime.us-east-1.amazonaws.com
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        credential_binding:
+          provider: aws
+        credential_signing: sigv4:body
+        signing_service: bedrock
+        signing_region: us-east-1
+        rules:
+          - allow:
+              method: POST
+              path: /model/*/converse
+    binaries:
+      - path: "/**"
+
+  observability_mcp:
+    name: telemetry-mcp-server
+    endpoints:
+      - host: mcp.telemetry.example.com
+        port: 443
+        protocol: mcp
+        enforcement: enforce
+        mcp:
+          versions: ["2025-11-25"]
+          strict_tool_names: true
+        rules:
+          - allow:
+              method: initialize
+          - allow:
+              method: tools/list
+          - allow:
+              method: tools/call
+              tool: "metrics.*"
+        deny_rules:
+          - method: tools/call
+            tool: "metrics.delete_*"
+    binaries:
+      - path: "/**"

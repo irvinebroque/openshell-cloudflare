@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0
+
+id: aws
+display_name: AWS
+description: Endpointless AWS credentials for SigV4 proxy re-signing
+category: inference
+credentials:
+  - name: access_key_id
+    env_vars: [AWS_ACCESS_KEY_ID]
+    required: true
+  - name: secret_access_key
+    env_vars: [AWS_SECRET_ACCESS_KEY]
+    required: true
+  - name: session_token
+    env_vars: [AWS_SESSION_TOKEN]
+    required: false
