@@ -286,6 +286,8 @@ pub struct ContainerPlanIr {
     pub scheduling_policy: SchedulingPolicy,
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dockerfile: Option<String>,
     pub instance: ContainerInstanceIr,
     pub enable_internet: bool,

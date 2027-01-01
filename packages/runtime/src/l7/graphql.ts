@@ -254,7 +254,14 @@ export function parseGraphqlOperations(query: string): ParsedGraphqlOperation[] 
     }
   }
 
-  function parseSelectionSet(): RawSelectionSet {
+  const MAX_SELECTION_SET_DEPTH = 64;
+
+  function parseSelectionSet(depth = 0): RawSelectionSet {
+    if (depth > MAX_SELECTION_SET_DEPTH) {
+      throw new GraphqlParseError(
+        `GraphQL selection set nesting exceeds maximum depth (${MAX_SELECTION_SET_DEPTH})`,
+      );
+    }
     expectPunct("{");
     const fields: string[] = [];
     const fragmentSpreads: string[] = [];
@@ -285,9 +292,13 @@ export function parseGraphqlOperations(query: string): ParsedGraphqlOperation[] 
             }
           }
           skipDirectives();
-          const inlineSel = parseSelectionSet();
-          fields.push(...inlineSel.fields);
-          fragmentSpreads.push(...inlineSel.fragmentSpreads);
+          const inlineSel = parseSelectionSet(depth + 1);
+          for (const field of inlineSel.fields) {
+            fields.push(field);
+          }
+          for (const spread of inlineSel.fragmentSpreads) {
+            fragmentSpreads.push(spread);
+          }
         }
         continue;
       }
@@ -560,6 +571,18 @@ export function evaluateGraphql(endpoint: EndpointIr, bodyText: string): L7Decis
     }
 
     const payload = item as Record<string, unknown>;
+    if (
+      payload.operationName !== undefined &&
+      payload.operationName !== null &&
+      typeof payload.operationName !== "string"
+    ) {
+      return {
+        allowed: false,
+        deniedByRule: false,
+        auditOnly,
+        reason: "invalid graphql operationName",
+      };
+    }
     const rawQuery = typeof payload.query === "string" ? payload.query : "";
     const operationName =
       typeof payload.operationName === "string" && payload.operationName.length > 0
@@ -572,17 +595,24 @@ export function evaluateGraphql(endpoint: EndpointIr, bodyText: string): L7Decis
       !Array.isArray(payload.extensions)
         ? (payload.extensions as Record<string, unknown>)
         : undefined;
+    const hasPersistedExtension =
+      extensions !== undefined &&
+      Object.hasOwn(extensions, "persistedQuery") &&
+      extensions.persistedQuery !== undefined &&
+      extensions.persistedQuery !== null;
     const persistedQuery =
-      extensions?.persistedQuery &&
+      hasPersistedExtension &&
       typeof extensions.persistedQuery === "object" &&
       !Array.isArray(extensions.persistedQuery)
         ? (extensions.persistedQuery as Record<string, unknown>)
         : undefined;
 
     const hasPersistedQueryField =
-      persistedQuery !== undefined ||
-      Object.hasOwn(payload, "id") ||
-      Object.hasOwn(payload, "documentId");
+      hasPersistedExtension ||
+      (Object.hasOwn(payload, "id") && payload.id !== undefined && payload.id !== null) ||
+      (Object.hasOwn(payload, "documentId") &&
+        payload.documentId !== undefined &&
+        payload.documentId !== null);
 
     const persistedId =
       (typeof persistedQuery?.sha256Hash === "string" ? persistedQuery.sha256Hash : undefined) ??
@@ -625,11 +655,25 @@ export function evaluateGraphql(endpoint: EndpointIr, bodyText: string): L7Decis
           reason: `unregistered graphql persisted query '${persistedId}'`,
         };
       }
+      if (
+        operationName !== undefined &&
+        registered.operationName !== undefined &&
+        registered.operationName !== operationName
+      ) {
+        return {
+          allowed: false,
+          deniedByRule: false,
+          auditOnly,
+          reason: `graphql persisted query operationName '${operationName}' does not match registered '${registered.operationName}'`,
+        };
+      }
       resolvedOps.push({
         operationType: registered.operationType,
         ...(registered.operationName !== undefined
           ? { operationName: registered.operationName }
-          : {}),
+          : operationName !== undefined
+            ? { operationName }
+            : {}),
         fields: registered.fields,
       });
       continue;

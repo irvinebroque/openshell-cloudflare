@@ -272,11 +272,30 @@ fn into_packed_buffer(output: String) -> u64 {
     let boxed: Box<[u8]> = output.into_bytes().into_boxed_slice();
     let len = boxed.len();
     let ptr = Box::into_raw(boxed).cast::<u8>();
-    ((ptr as usize as u64) << 32) | (len as u64)
+    let Ok(ptr_u32) = u32::try_from(ptr as usize) else {
+        // SAFETY: `ptr` and `len` were just produced by `Box::into_raw` on a boxed slice.
+        unsafe {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = Box::from_raw(slice_ptr);
+        }
+        panic!("packed Wasm FFI buffer pointer exceeds 32-bit linear-memory address space");
+    };
+    let Ok(len_u32) = u32::try_from(len) else {
+        // SAFETY: `ptr` and `len` were just produced by `Box::into_raw` on a boxed slice.
+        unsafe {
+            let slice_ptr = std::ptr::slice_from_raw_parts_mut(ptr, len);
+            let _ = Box::from_raw(slice_ptr);
+        }
+        panic!("packed Wasm FFI buffer length exceeds u32::MAX");
+    };
+    (u64::from(ptr_u32) << 32) | u64::from(len_u32)
 }
 
 unsafe fn read_utf8_input<'a>(ptr: *const u8, len: usize) -> Result<&'a str, &'static str> {
-    if ptr.is_null() && len > 0 {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
         return Err("null input pointer");
     }
     // SAFETY: Host allocated `[ptr .. ptr + len]` via `alloc` and wrote initialized UTF-8 bytes.
@@ -357,5 +376,16 @@ mod tests {
         assert_eq!(parsed["ok"], true);
         assert_eq!(parsed["hotReloadable"], false);
         assert_ne!(parsed["violations"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn read_utf8_input_handles_empty_null_and_rejects_nonempty_null() {
+        // SAFETY: len == 0 returns Ok("") before creating any slice from null.
+        let empty = unsafe { read_utf8_input(std::ptr::null(), 0) };
+        assert_eq!(empty, Ok(""));
+
+        // SAFETY: non-zero len with null pointer is checked and rejected before slice creation.
+        let err = unsafe { read_utf8_input(std::ptr::null(), 4) };
+        assert_eq!(err, Err("null input pointer"));
     }
 }

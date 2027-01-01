@@ -117,6 +117,8 @@ pub enum CompileError {
         policy_key: String,
         provider: String,
     },
+    #[error("invalid compiler option: {0}")]
+    InvalidOption(String),
 }
 
 /// Map `OpenShell` `--cpu` / `--memory` hints (or an explicit `instance`) to a
@@ -612,17 +614,33 @@ pub fn compile_policy_document(
         .unwrap_or(DEFAULT_INACTIVITY_TIMEOUT_MS)
         .clamp(1, MAX_INACTIVITY_TIMEOUT_MS);
     let raw_workdir = options.workdir.as_deref().unwrap_or("/workspace");
-    let normalized_workdir = normalize_path(raw_workdir);
-    let workdir = if normalized_workdir.starts_with('/') {
-        normalized_workdir
-    } else {
-        "/workspace".to_owned()
-    };
+    if raw_workdir.is_empty()
+        || !raw_workdir.starts_with('/')
+        || raw_workdir.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || std::path::Path::new(raw_workdir)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(CompileError::InvalidOption(format!(
+            "workdir '{raw_workdir}' must be an absolute path without control characters or '..' traversal"
+        )));
+    }
+    let workdir = normalize_path(raw_workdir);
 
     let image = options
         .image
         .clone()
         .unwrap_or_else(|| "debian:trixie-slim".to_owned());
+    if image.is_empty()
+        || !image.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+        })
+    {
+        return Err(CompileError::InvalidOption(format!(
+            "container image '{image}' contains invalid characters (only OCI reference characters [A-Za-z0-9._:/@-] are permitted)"
+        )));
+    }
+
     let dockerfile = options.dockerfile.clone().or_else(|| {
         if options.image.is_none() {
             Some("./container/Dockerfile".to_owned())
@@ -630,10 +648,18 @@ pub fn compile_policy_document(
             None
         }
     });
+    if let Some(ref df) = dockerfile
+        && (df.is_empty() || df.bytes().any(|b| b < 0x20 || b == 0x7f))
+    {
+        return Err(CompileError::InvalidOption(
+            "dockerfile path must be non-empty and must not contain control characters".to_owned(),
+        ));
+    }
 
     let container = ContainerPlanIr {
         scheduling_policy: SchedulingPolicy::DurableObject,
         image,
+        image_key: Some("sandbox".to_owned()),
         dockerfile,
         instance: map_resources_to_instance(options),
         enable_internet: false,

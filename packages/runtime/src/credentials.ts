@@ -271,55 +271,118 @@ function isAsciiHexByte(code: number): number {
   return -1;
 }
 
+interface SparseDecodedAscii {
+  text: string;
+  escDecodedIdx: number[];
+  decodedPercent: boolean;
+}
+
+function decodePrintableAsciiPercentPass(input: string): SparseDecodedAscii | null {
+  let pct = input.indexOf("%");
+  if (pct === -1) {
+    return null;
+  }
+
+  let cursor = 0;
+  let decodedLen = 0;
+  let decodedPercent = false;
+  const chunks: string[] = [];
+  const escDecodedIdx: number[] = [];
+
+  while (pct !== -1) {
+    if (pct + 2 < input.length) {
+      const hi = isAsciiHexByte(input.charCodeAt(pct + 1));
+      const lo = isAsciiHexByte(input.charCodeAt(pct + 2));
+      if (hi !== -1 && lo !== -1) {
+        const byte = (hi << 4) | lo;
+        if (byte >= 0x20 && byte <= 0x7e) {
+          if (byte === 0x25) {
+            decodedPercent = true;
+          }
+          if (pct > cursor) {
+            const seg = input.slice(cursor, pct);
+            chunks.push(seg);
+            decodedLen += seg.length;
+          }
+          escDecodedIdx.push(decodedLen);
+          chunks.push(String.fromCharCode(byte));
+          decodedLen += 1;
+          cursor = pct + 3;
+          pct = input.indexOf("%", cursor);
+          continue;
+        }
+      }
+    }
+    pct = input.indexOf("%", pct + 1);
+  }
+
+  if (escDecodedIdx.length === 0) {
+    return null;
+  }
+  if (cursor < input.length) {
+    chunks.push(input.slice(cursor));
+  }
+  return { text: chunks.join(""), escDecodedIdx, decodedPercent };
+}
+
+function countEscapesBeforeIdx(escDecodedIdx: readonly number[], target: number): number {
+  let lo = 0;
+  let hi = escDecodedIdx.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (escDecodedIdx[mid]! < target) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+function hasDecodedMarkerTouchingEscape(
+  decoded: SparseDecodedAscii,
+  requireEscapeOverlap: boolean,
+): boolean {
+  const lower = decoded.text.toLowerCase();
+  const needles = ["openshell:resolve:env:", "openshell-resolve-env-"] as const;
+  for (const needle of needles) {
+    let pos = lower.indexOf(needle);
+    while (pos !== -1) {
+      if (!requireEscapeOverlap) {
+        return true;
+      }
+      const beforeStart = countEscapesBeforeIdx(decoded.escDecodedIdx, pos);
+      const beforeEnd = countEscapesBeforeIdx(decoded.escDecodedIdx, pos + needle.length);
+      if (beforeEnd > beforeStart) {
+        return true;
+      }
+      pos = lower.indexOf(needle, pos + 1);
+    }
+  }
+  return false;
+}
+
 /**
  * Strictly linear O(N) detector for ANY percent-encoded OpenShell credential
- * marker (full, partial, or letter-encoded `%XX` variants of
- * `openshell:resolve:env:` or `OPENSHELL-RESOLVE-ENV-`), with zero false
- * positives when unrelated `%20` escapes coexist with raw placeholders.
+ * marker (full, partial, letter-encoded `%XX`, or double-encoded `%25XX`
+ * variants of `openshell:resolve:env:` or `OPENSHELL-RESOLVE-ENV-`), with zero
+ * false positives when unrelated `%20` escapes coexist with raw placeholders.
  */
 export function hasPercentEncodedMarker(text: string): boolean {
   if (!text.includes("%")) {
     return false;
   }
-
-  let decodedLower = "";
-  const pctInside: number[] = [];
-  let pctCount = 0;
-
-  for (let i = 0; i < text.length; i += 1) {
-    const c = text.charCodeAt(i);
-    if (c === 0x25 && i + 2 < text.length) {
-      const hi = isAsciiHexByte(text.charCodeAt(i + 1));
-      const lo = isAsciiHexByte(text.charCodeAt(i + 2));
-      if (hi !== -1 && lo !== -1) {
-        const byte = (hi << 4) | lo;
-        const lowerByte = byte >= 0x41 && byte <= 0x5a ? byte + 32 : byte;
-        decodedLower += String.fromCharCode(lowerByte);
-        pctCount += 1;
-        pctInside.push(pctCount);
-        i += 2;
-        continue;
-      }
-    }
-    const lowerC = c >= 0x41 && c <= 0x5a ? c + 32 : c;
-    decodedLower += String.fromCharCode(lowerC);
-    pctInside.push(pctCount);
-  }
-
-  if (pctCount === 0) {
+  const pass1 = decodePrintableAsciiPercentPass(text);
+  if (pass1 === null) {
     return false;
   }
-
-  const needles = ["openshell:resolve:env:", "openshell-resolve-env-"] as const;
-  for (const needle of needles) {
-    let pos = decodedLower.indexOf(needle);
-    while (pos !== -1) {
-      const startCount = pos > 0 ? pctInside[pos - 1]! : 0;
-      const endCount = pctInside[pos + needle.length - 1]!;
-      if (endCount > startCount) {
-        return true;
-      }
-      pos = decodedLower.indexOf(needle, pos + 1);
+  if (hasDecodedMarkerTouchingEscape(pass1, true)) {
+    return true;
+  }
+  if (pass1.decodedPercent) {
+    const pass2 = decodePrintableAsciiPercentPass(pass1.text);
+    if (pass2 !== null && hasDecodedMarkerTouchingEscape(pass2, true)) {
+      return true;
     }
   }
   return false;
@@ -351,6 +414,116 @@ interface FoundMarker {
 
 function isIssuedRightBoundary(code: number): boolean {
   return code === -1 || isTokenStopCode(code) || code === 0x3a; // `:` separates Basic user:pass
+}
+
+function scanGapForNonIssuedMarkers(
+  text: string,
+  gapStart: number,
+  gapEnd: number,
+  out: FoundMarker[],
+  stopOnInvalid: boolean,
+): boolean {
+  if (gapEnd - gapStart < PROVIDER_ALIAS_MARKER.length) {
+    return false;
+  }
+
+  const canonStarts: number[] = [];
+  const canonEnds: number[] = [];
+  let canonIdx = text.indexOf(PLACEHOLDER_PREFIX, gapStart);
+  while (canonIdx !== -1 && canonIdx + PLACEHOLDER_PREFIX.length <= gapEnd) {
+    let end = canonIdx + PLACEHOLDER_PREFIX.length;
+    while (end < gapEnd && !isTokenStopCode(text.charCodeAt(end))) {
+      end += 1;
+    }
+    canonStarts.push(canonIdx);
+    canonEnds.push(end);
+    canonIdx = text.indexOf(PLACEHOLDER_PREFIX, end);
+  }
+
+  const aliasStarts: number[] = [];
+  const aliasEnds: number[] = [];
+  let aliasIdx = text.indexOf(PROVIDER_ALIAS_MARKER, gapStart);
+  while (aliasIdx !== -1 && aliasIdx + PROVIDER_ALIAS_MARKER.length <= gapEnd) {
+    let start = aliasIdx;
+    while (start > gapStart && isAliasPrefixCode(text.charCodeAt(start - 1))) {
+      start -= 1;
+    }
+    let end = aliasIdx + PROVIDER_ALIAS_MARKER.length;
+    while (end < gapEnd && !isTokenStopCode(text.charCodeAt(end))) {
+      end += 1;
+    }
+    aliasStarts.push(start);
+    aliasEnds.push(end);
+    aliasIdx = text.indexOf(PROVIDER_ALIAS_MARKER, end);
+  }
+
+  let ci = 0;
+  let ai = 0;
+  let cursor = gapStart;
+  while (ci < canonStarts.length || ai < aliasStarts.length) {
+    let start: number;
+    let end: number;
+    if (ai >= aliasStarts.length) {
+      start = canonStarts[ci]!;
+      end = canonEnds[ci]!;
+      ci += 1;
+    } else if (ci >= canonStarts.length) {
+      start = aliasStarts[ai]!;
+      end = aliasEnds[ai]!;
+      ai += 1;
+    } else {
+      const cs = canonStarts[ci]!;
+      const ce = canonEnds[ci]!;
+      const as = aliasStarts[ai]!;
+      const ae = aliasEnds[ai]!;
+      if (cs < as || (cs === as && ce >= ae)) {
+        start = cs;
+        end = ce;
+        ci += 1;
+      } else {
+        start = as;
+        end = ae;
+        ai += 1;
+      }
+    }
+
+    if (start < cursor) {
+      continue;
+    }
+    cursor = end;
+
+    const charLen = end - start;
+    if (charLen > MAX_BODY_TOKEN_BYTES) {
+      out.push({ raw: "", start, end, tooLong: true });
+      if (stopOnInvalid) {
+        return true;
+      }
+      continue;
+    }
+    const raw = text.slice(start, end);
+    if (
+      charLen * 3 > MAX_BODY_TOKEN_BYTES &&
+      textEncoder.encode(raw).byteLength > MAX_BODY_TOKEN_BYTES
+    ) {
+      out.push({ raw, start, end, tooLong: true });
+      if (stopOnInvalid) {
+        return true;
+      }
+      continue;
+    }
+    const parsed = parsePlaceholderToken(raw);
+    out.push({
+      raw,
+      start,
+      end,
+      malformed: parsed === null,
+    });
+    if (stopOnInvalid) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 function findMarkersInString(
@@ -396,120 +569,20 @@ function findMarkersInString(
     }
   }
 
-  // 2. Strictly linear O(N) scans for canonical and alias candidates.
-  // Both lists are naturally sorted by ascending `start` (alias prefix chars are
-  // disjoint from stop codes, so backward prefix expansion cannot cross a prior hit).
-  const canonStarts: number[] = [];
-  const canonEnds: number[] = [];
-  let canonIdx = text.indexOf(PLACEHOLDER_PREFIX);
-  while (canonIdx !== -1) {
-    let end = canonIdx + PLACEHOLDER_PREFIX.length;
-    while (end < text.length && !isTokenStopCode(text.charCodeAt(end))) {
-      end += 1;
-    }
-    canonStarts.push(canonIdx);
-    canonEnds.push(end);
-    canonIdx = text.indexOf(PLACEHOLDER_PREFIX, end);
-  }
-
-  const aliasStarts: number[] = [];
-  const aliasEnds: number[] = [];
-  let aliasIdx = text.indexOf(PROVIDER_ALIAS_MARKER);
-  while (aliasIdx !== -1) {
-    let start = aliasIdx;
-    while (start > 0 && isAliasPrefixCode(text.charCodeAt(start - 1))) {
-      start -= 1;
-    }
-    let end = aliasIdx + PROVIDER_ALIAS_MARKER.length;
-    while (end < text.length && !isTokenStopCode(text.charCodeAt(end))) {
-      end += 1;
-    }
-    aliasStarts.push(start);
-    aliasEnds.push(end);
-    aliasIdx = text.indexOf(PROVIDER_ALIAS_MARKER, end);
-  }
-
-  // 3. Linear merge of issued + canonical + alias streams in ascending `start` order.
+  // 2. Scan every uncovered gap between issued placeholders in strictly linear O(N) time.
+  // Scanning gaps bounded by issued intervals prevents non-stop-code delimiters (such as
+  // `:`, `=`, `.`, `-`) from merging adjacent unknown/malformed/oversized markers into an
+  // issued hit and swallowing them.
   const found: FoundMarker[] = [];
-  let issuedPtr = 0;
-  let ci = 0;
-  let ai = 0;
-  let genericCursor = 0;
-
-  while (ci < canonStarts.length || ai < aliasStarts.length) {
-    let start: number;
-    let end: number;
-    if (ai >= aliasStarts.length) {
-      start = canonStarts[ci]!;
-      end = canonEnds[ci]!;
-      ci += 1;
-    } else if (ci >= canonStarts.length) {
-      start = aliasStarts[ai]!;
-      end = aliasEnds[ai]!;
-      ai += 1;
-    } else {
-      const cs = canonStarts[ci]!;
-      const ce = canonEnds[ci]!;
-      const as = aliasStarts[ai]!;
-      const ae = aliasEnds[ai]!;
-      if (cs < as || (cs === as && ce >= ae)) {
-        start = cs;
-        end = ce;
-        ci += 1;
-      } else {
-        start = as;
-        end = ae;
-        ai += 1;
-      }
-    }
-
-    if (start < genericCursor) {
-      continue;
-    }
-    while (issuedPtr < issued.length && issued[issuedPtr]!.end <= start) {
-      found.push(issued[issuedPtr]!);
-      issuedPtr += 1;
-    }
-    if (issuedPtr < issued.length && issued[issuedPtr]!.start < end) {
-      continue;
-    }
-
-    genericCursor = end;
-    const charLen = end - start;
-    if (charLen > MAX_BODY_TOKEN_BYTES) {
-      found.push({ raw: "", start, end, tooLong: true });
-      if (stopOnInvalid) {
-        return found;
-      }
-      continue;
-    }
-    const raw = text.slice(start, end);
-    if (
-      charLen * 3 > MAX_BODY_TOKEN_BYTES &&
-      textEncoder.encode(raw).byteLength > MAX_BODY_TOKEN_BYTES
-    ) {
-      found.push({ raw, start, end, tooLong: true });
-      if (stopOnInvalid) {
-        return found;
-      }
-      continue;
-    }
-    const parsed = parsePlaceholderToken(raw);
-    found.push({
-      raw,
-      start,
-      end,
-      malformed: parsed === null,
-    });
-    if (stopOnInvalid) {
+  let gapStart = 0;
+  for (const hit of issued) {
+    if (scanGapForNonIssuedMarkers(text, gapStart, hit.start, found, stopOnInvalid)) {
       return found;
     }
+    found.push(hit);
+    gapStart = hit.end;
   }
-
-  while (issuedPtr < issued.length) {
-    found.push(issued[issuedPtr]!);
-    issuedPtr += 1;
-  }
+  scanGapForNonIssuedMarkers(text, gapStart, text.length, found, stopOnInvalid);
 
   return found;
 }
@@ -798,6 +871,24 @@ export type ResolveCredentialsResult =
       credentialProvider?: string;
     };
 
+function validatePathSecret(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const c = value.charCodeAt(i);
+    if (
+      c <= 0x20 ||
+      c === 0x7f ||
+      c === 0x2f || // /
+      c === 0x5c || // \
+      c === 0x3f || // ?
+      c === 0x23 || // #
+      c === 0x25 // %
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function encodeReplacedPathForWire(replacedPath: string, preserveEncodedSlash: boolean): string {
   const trailingSlash = replacedPath.length > 1 && replacedPath.endsWith("/");
   const segments = replacedPath.split("/");
@@ -878,7 +969,7 @@ export async function resolveRequestCredentials(
   let bodyModified = false;
 
   const isPlaintextHttp = outUrl.protocol === "http:";
-  const allowPlaintext = candidateEndpoints.some((ep) => ep.allowPlaintextCredentials);
+  const allowPlaintext = candidateEndpoints.every((ep) => ep.allowPlaintextCredentials);
   const allowBodyRewrite = candidateEndpoints.some((ep) => ep.requestBodyCredentialRewrite);
   const resolvedCredentials: BoundCredentialIr[] = [];
   const resolvedPathSlots: string[] = [];
@@ -1193,6 +1284,23 @@ export async function resolveRequestCredentials(
     }
   }
 
+  // Phase 2b: Validate path-slot secrets against CWE-22 path traversal / URL metacharacters.
+  for (const marker of pathMarkers) {
+    const cred = marker.credential!;
+    const secret = secretMap.get(cred.cloudflareSecretName);
+    if (secret !== undefined && !validatePathSecret(secret)) {
+      return {
+        ok: false,
+        status: 403,
+        errorCode: "invalid_resolved_secret",
+        message:
+          "Resolved path credential contains forbidden URL path characters ('/', '\\', '?', '#', '%', or whitespace)",
+        surface: "http-request-path",
+        credentialProvider: cred.providerId,
+      };
+    }
+  }
+
   // Phase 3: Apply synchronous replacements across headers, query, path, and body.
   for (const plan of headerPlans) {
     if (plan.stripForFederated) {
@@ -1224,6 +1332,16 @@ export async function resolveRequestCredentials(
         resolvedPathSlots.push(secret);
       },
     );
+    if (replacedPath.split("/").some((seg) => seg === "." || seg === "..")) {
+      return {
+        ok: false,
+        status: 403,
+        errorCode: "invalid_resolved_secret",
+        message: "Resolved path credential produced a dot-segment traversal",
+        surface: "http-request-path",
+        credentialProvider: pathMarkers[0]?.credential?.providerId,
+      };
+    }
     outUrl.pathname = encodeReplacedPathForWire(replacedPath, input.endpoint.allowEncodedSlash);
   }
 

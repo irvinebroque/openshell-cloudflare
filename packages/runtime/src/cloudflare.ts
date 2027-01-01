@@ -85,11 +85,24 @@ export function verifyBearerTokenConstantTime(
   return timingSafeStringEqual(presented, expectedToken);
 }
 
+function isRootIdentifier(part: string): boolean {
+  const norm = part.trim().toLowerCase();
+  if (norm === "root") {
+    return true;
+  }
+  return /^[+-]?0+$/.test(norm) || /^[+-]?0x0+$/i.test(norm);
+}
+
 function isRootUserSpec(user: string): boolean {
-  const trimmed = user.trim().toLowerCase();
-  const colonIdx = trimmed.indexOf(":");
-  const baseUser = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx).trim();
-  return baseUser === "root" || baseUser === "0";
+  const trimmed = user.trim();
+  if (trimmed.length === 0) {
+    return false;
+  }
+  const parts = trimmed.split(":");
+  if (parts.length > 2) {
+    return true;
+  }
+  return parts.some((part) => part.length > 0 && isRootIdentifier(part));
 }
 
 async function readBoundedUtf8Body(
@@ -709,7 +722,9 @@ export class OpenShellSandboxController {
     for (const cred of this.activeIr.credentials) {
       placeholderEnv[cred.envVar] = cred.aliasPlaceholder ?? cred.placeholder;
     }
-    return { ...this.activeIr.container.trustEnv, ...placeholderEnv, ...extra };
+    // Policy-owned CA trust and credential placeholder env vars MUST take precedence
+    // over caller-supplied `extra` env so callers cannot disable TLS trust or hijack placeholders.
+    return { ...extra, ...this.activeIr.container.trustEnv, ...placeholderEnv };
   }
 
   private async persistRegisteredIntercepts(): Promise<void> {
@@ -854,15 +869,24 @@ export class OpenShellSandboxController {
       await this.registerIntercepts(container, opts?.customIntercepts, false);
       await this.persistRegisteredIntercepts();
 
+      const configuredImage = this.activeIr.container.image;
+      const configuredImageKey = this.activeIr.container.imageKey;
       const resolvedImage =
         opts?.image ??
-        (container.images && Object.hasOwn(container.images, this.activeIr.container.image)
-          ? container.images[this.activeIr.container.image]
+        (container.images && Object.hasOwn(container.images, configuredImage)
+          ? container.images[configuredImage]
           : undefined) ??
-        (container.images && Object.hasOwn(container.images, "sandbox")
+        (container.images &&
+        configuredImageKey &&
+        Object.hasOwn(container.images, configuredImageKey)
+          ? container.images[configuredImageKey]
+          : undefined) ??
+        (container.images &&
+        configuredImage !== "cloudflare/debian-trixie" &&
+        Object.hasOwn(container.images, "sandbox")
           ? container.images.sandbox
           : undefined) ??
-        this.activeIr.container.image;
+        configuredImage;
 
       const baseOpts = {
         enableInternet: false as const,
@@ -1295,13 +1319,7 @@ export class OpenShellSandboxController {
           { status: 400 },
         );
       }
-      if (
-        body === null ||
-        typeof body !== "object" ||
-        !Array.isArray((body as { cmd?: unknown }).cmd) ||
-        (body as { cmd: unknown[] }).cmd.length === 0 ||
-        !(body as { cmd: unknown[] }).cmd.every((c) => typeof c === "string")
-      ) {
+      if (body === null || typeof body !== "object" || Array.isArray(body)) {
         return Response.json(
           {
             error: "invalid_exec_request",
@@ -1310,18 +1328,49 @@ export class OpenShellSandboxController {
           { status: 400 },
         );
       }
-      const payload = body as {
-        cmd: string[];
-        cwd?: string;
-        env?: Record<string, string>;
-        user?: string;
-      };
+      const rawObj = body as Record<string, unknown>;
+      const cmd = rawObj.cmd;
+      const cwd = rawObj.cwd;
+      const env = rawObj.env;
+      const user = rawObj.user;
+
+      const validCmd =
+        Array.isArray(cmd) && cmd.length > 0 && cmd.every((c) => typeof c === "string");
+      const validCwd =
+        cwd === undefined || (typeof cwd === "string" && cwd.length > 0 && !cwd.includes("\0"));
+      const validUser =
+        user === undefined ||
+        (typeof user === "string" && !user.includes("\0") && !/[\r\n]/.test(user));
+      const validEnv =
+        env === undefined ||
+        (env !== null &&
+          typeof env === "object" &&
+          !Array.isArray(env) &&
+          Object.entries(env as Record<string, unknown>).every(
+            ([k, v]) =>
+              k.length > 0 &&
+              !k.includes("=") &&
+              !k.includes("\0") &&
+              typeof v === "string" &&
+              !v.includes("\0"),
+          ));
+
+      if (!validCmd || !validCwd || !validUser || !validEnv) {
+        return Response.json(
+          {
+            error: "invalid_exec_request",
+            message:
+              "Expected { cmd: string[], cwd?: string, env?: Record<string, string>, user?: string }",
+          },
+          { status: 400 },
+        );
+      }
       let proc: ExecProcessLike;
       try {
-        proc = await this.exec(payload.cmd, {
-          cwd: payload.cwd,
-          env: payload.env,
-          user: payload.user,
+        proc = await this.exec(cmd as string[], {
+          cwd: cwd as string | undefined,
+          env: env as Record<string, string> | undefined,
+          user: user as string | undefined,
         });
       } catch (err) {
         if (err instanceof ExecPrivilegeEscalationError) {

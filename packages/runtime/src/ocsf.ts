@@ -341,11 +341,49 @@ const ENCODED_MARKER_BYTES = [
   0x65, 0x00, 0x65, 0x6e, 0x76, 0x00,
 ] as const;
 
+function decodeSingleStepByte(input: string, pos: number, len: number): number {
+  const c = input.charCodeAt(pos);
+  if (c === 0x25 && pos + 2 < len) {
+    const hi = isAsciiHexVal(input.charCodeAt(pos + 1));
+    const lo = isAsciiHexVal(input.charCodeAt(pos + 2));
+    if (hi !== -1 && lo !== -1) {
+      return (hi << 4) | lo | (3 << 16);
+    }
+  }
+  return c | (1 << 16);
+}
+
 /**
- * Match a raw or arbitrarily `%XX`-encoded `openshell:resolve:env:` or
- * `openshell-resolve-env-` marker starting at `start`.
- * Returns `> 0` (end index) for canonical, `< 0` (`-end index`) for alias,
- * or `0` on mismatch, with zero heap allocations.
+ * Decode a raw, single `%XX`-encoded, or double `%25XX`-encoded ASCII byte at
+ * `pos`, packing `(step << 16) | byte` with zero heap allocations.
+ */
+function decodeMarkerBytePacked(input: string, pos: number, len: number): number {
+  const first = decodeSingleStepByte(input, pos, len);
+  const b1 = first & 0xffff;
+  const step1 = first >>> 16;
+  if (step1 === 3 && b1 === 0x25 && pos + 3 < len) {
+    const h1 = decodeSingleStepByte(input, pos + 3, len);
+    const h1Byte = h1 & 0xffff;
+    const h1Step = h1 >>> 16;
+    const hi = isAsciiHexVal(h1Byte);
+    if (hi !== -1 && pos + 3 + h1Step < len) {
+      const h2 = decodeSingleStepByte(input, pos + 3 + h1Step, len);
+      const h2Byte = h2 & 0xffff;
+      const h2Step = h2 >>> 16;
+      const lo = isAsciiHexVal(h2Byte);
+      if (lo !== -1) {
+        return (hi << 4) | lo | ((3 + h1Step + h2Step) << 16);
+      }
+    }
+  }
+  return first;
+}
+
+/**
+ * Match a raw, single-encoded (`%XX`), or double-encoded (`%25XX`)
+ * `openshell:resolve:env:` or `openshell-resolve-env-` marker starting at
+ * `start`. Returns `> 0` (end index) for canonical, `< 0` (`-end index`) for
+ * alias, or `0` on mismatch, with zero heap allocations.
  */
 function matchEncodedMarkerAt(input: string, start: number, len: number): number {
   let pos = start;
@@ -354,19 +392,9 @@ function matchEncodedMarkerAt(input: string, start: number, len: number): number
     if (pos >= len) {
       return 0;
     }
-    let b = input.charCodeAt(pos);
-    if (b === 0x25 && pos + 2 < len) {
-      const hi = isAsciiHexVal(input.charCodeAt(pos + 1));
-      const lo = isAsciiHexVal(input.charCodeAt(pos + 2));
-      if (hi !== -1 && lo !== -1) {
-        b = (hi << 4) | lo;
-        pos += 3;
-      } else {
-        pos += 1;
-      }
-    } else {
-      pos += 1;
-    }
+    const packed = decodeMarkerBytePacked(input, pos, len);
+    let b = packed & 0xffff;
+    pos += packed >>> 16;
     if (b >= 0x41 && b <= 0x5a) {
       b += 32;
     }
@@ -386,12 +414,16 @@ function matchEncodedMarkerAt(input: string, start: number, len: number): number
   return sep === 0x3a ? pos : -pos;
 }
 
+const LOWER_CANONICAL_PREFIX = CANONICAL_PLACEHOLDER_PREFIX.toLowerCase();
+const LOWER_ALIAS_MARKER = ALIAS_PLACEHOLDER_MARKER.toLowerCase();
+
 function scrubPlaceholdersLinear(input: string): string {
   const len = input.length;
   const hasPct = input.includes("%");
   if (!hasPct) {
-    const hasCanon = input.includes(CANONICAL_PLACEHOLDER_PREFIX);
-    const hasAlias = input.includes(ALIAS_PLACEHOLDER_MARKER);
+    const lower = input.toLowerCase();
+    const hasCanon = lower.includes(LOWER_CANONICAL_PREFIX);
+    const hasAlias = lower.includes(LOWER_ALIAS_MARKER);
     if (!hasCanon && !hasAlias) {
       return input;
     }
@@ -399,68 +431,65 @@ function scrubPlaceholdersLinear(input: string): string {
     const canonStarts: number[] = [];
     const canonEnds: number[] = [];
     if (hasCanon) {
-      let idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX);
+      let idx = lower.indexOf(LOWER_CANONICAL_PREFIX);
       while (idx !== -1) {
-        let end = idx + CANONICAL_PLACEHOLDER_PREFIX.length;
+        let end = idx + LOWER_CANONICAL_PREFIX.length;
         while (end < len && !isScrubStopCode(input.charCodeAt(end))) {
           end += 1;
         }
         canonStarts.push(idx);
         canonEnds.push(end);
-        idx = input.indexOf(CANONICAL_PLACEHOLDER_PREFIX, end);
+        idx = lower.indexOf(LOWER_CANONICAL_PREFIX, end);
       }
     }
 
     const aliasStarts: number[] = [];
     const aliasEnds: number[] = [];
     if (hasAlias) {
-      let idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER);
+      let idx = lower.indexOf(LOWER_ALIAS_MARKER);
       while (idx !== -1) {
         let start = idx;
         while (start > 0 && isScrubAliasPrefixCode(input.charCodeAt(start - 1))) {
           start -= 1;
         }
-        let end = idx + ALIAS_PLACEHOLDER_MARKER.length;
+        let end = idx + LOWER_ALIAS_MARKER.length;
         while (end < len && !isScrubStopCode(input.charCodeAt(end))) {
           end += 1;
         }
         aliasStarts.push(start);
         aliasEnds.push(end);
-        idx = input.indexOf(ALIAS_PLACEHOLDER_MARKER, end);
+        idx = lower.indexOf(LOWER_ALIAS_MARKER, end);
       }
     }
 
     return applyMergedScrubRanges(input, canonStarts, canonEnds, aliasStarts, aliasEnds);
   }
 
-  // Single-pass zero-allocation scanner that matches raw or partially/fully
-  // `%XX`-encoded canonical and alias placeholder markers directly on `input`.
+  // Single-pass zero-allocation scanner that matches raw, single `%XX`-encoded,
+  // or double `%25XX`-encoded canonical and alias placeholder markers directly on `input`.
   let parts: string[] | null = null;
   let cursor = 0;
   let i = 0;
   while (i < len) {
     const c = input.charCodeAt(i);
+    let advanceOnMiss = 1;
     if (c !== 0x6f && c !== 0x4f) {
       if (c !== 0x25 || i + 2 >= len) {
         i += 1;
         continue;
       }
-      const hi = isAsciiHexVal(input.charCodeAt(i + 1));
-      const lo = isAsciiHexVal(input.charCodeAt(i + 2));
-      if (hi === -1 || lo === -1) {
-        i += 1;
-        continue;
-      }
-      const decoded = (hi << 4) | lo;
+      const packed = decodeMarkerBytePacked(input, i, len);
+      const decoded = packed & 0xffff;
+      advanceOnMiss = packed >>> 16;
       if (decoded !== 0x6f && decoded !== 0x4f) {
-        i += 3;
+        i += advanceOnMiss;
         continue;
       }
     }
 
     const matched = matchEncodedMarkerAt(input, i, len);
     if (matched === 0) {
-      i += c === 0x25 ? 3 : 1;
+      i += advanceOnMiss;
       continue;
     }
 

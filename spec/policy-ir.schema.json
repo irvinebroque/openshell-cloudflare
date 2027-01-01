@@ -81,6 +81,7 @@
       "properties": {
         "schedulingPolicy": { "const": "durable_object" },
         "image": { "type": "string", "minLength": 1 },
+        "imageKey": { "type": "string", "minLength": 1 },
         "dockerfile": { "type": "string" },
         "instance": {
           "oneOf": [
