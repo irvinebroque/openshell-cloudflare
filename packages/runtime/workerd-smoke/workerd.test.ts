@@ -8,6 +8,18 @@ import type { OcsfEvent, PolicyIR } from "../src/index.js";
 import type { SmokeEnv } from "./worker.js";
 
 const smokeEnv = env as unknown as SmokeEnv;
+const CONTROL_AUTH_HEADER = "Bearer workerd-smoke-control-token";
+
+function controlHeaders(
+  sandbox: string,
+  extra?: Record<string, string>,
+): Record<string, string> {
+  return {
+    authorization: CONTROL_AUTH_HEADER,
+    "X-OpenShell-Sandbox": sandbox,
+    ...extra,
+  };
+}
 
 function appendStatuspageEndpoint(baseYaml: string): string {
   return `${baseYaml.trimEnd()}
@@ -67,11 +79,18 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     vi.restoreAllMocks();
   });
 
-  it("1. serves GET /_openshell/status and GET /_openshell/policy from real DO SQLite storage (generation 1)", async () => {
+  it("1. enforces Bearer auth on /_openshell/* and serves status + policy from real DO SQLite storage (generation 1)", async () => {
     const sandbox = "smoke-status";
 
-    const statusResp = await SELF.fetch("https://smoke.example/_openshell/status", {
+    // Unauthenticated control-plane requests must be rejected with 401
+    const unauthResp = await SELF.fetch("https://smoke.example/_openshell/status", {
       headers: { "X-OpenShell-Sandbox": sandbox },
+    });
+    expect(unauthResp.status).toBe(401);
+    await unauthResp.text();
+
+    const statusResp = await SELF.fetch("https://smoke.example/_openshell/status", {
+      headers: controlHeaders(sandbox),
     });
     expect(statusResp.status).toBe(200);
     const status = (await statusResp.json()) as {
@@ -86,7 +105,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     expect(status.interceptEntriesMax).toBe(128);
 
     const policyResp = await SELF.fetch("https://smoke.example/_openshell/policy", {
-      headers: { "X-OpenShell-Sandbox": sandbox },
+      headers: controlHeaders(sandbox),
     });
     expect(policyResp.status).toBe(200);
     const policy = (await policyResp.json()) as {
@@ -249,7 +268,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     ]);
 
     const logsResp = await SELF.fetch("https://smoke.example/_openshell/logs", {
-      headers: { "X-OpenShell-Sandbox": sandbox },
+      headers: controlHeaders(sandbox),
     });
     expect(logsResp.status).toBe(200);
     const logsBody = (await logsResp.json()) as { events: OcsfEvent[] };
@@ -286,10 +305,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     const updatedYaml = appendStatuspageEndpoint(srePolicyYaml);
     const reloadResp = await SELF.fetch("https://smoke.example/_openshell/policy", {
       method: "POST",
-      headers: {
-        "content-type": "text/yaml; charset=utf-8",
-        "X-OpenShell-Sandbox": sandbox,
-      },
+      headers: controlHeaders(sandbox, { "content-type": "text/yaml; charset=utf-8" }),
       body: updatedYaml,
     });
     expect(reloadResp.status).toBe(200);
@@ -317,7 +333,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     await evictDurableObject(stub);
 
     const statusAfterEvict = await SELF.fetch("https://smoke.example/_openshell/status", {
-      headers: { "X-OpenShell-Sandbox": sandbox },
+      headers: controlHeaders(sandbox),
     });
     expect(statusAfterEvict.status).toBe(200);
     const postEvict = (await statusAfterEvict.json()) as {
@@ -335,10 +351,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     const networkOnlyYaml = appendStatuspageEndpoint(srePolicyYaml);
     const gen2Resp = await SELF.fetch("https://smoke.example/_openshell/policy", {
       method: "POST",
-      headers: {
-        "content-type": "text/yaml",
-        "X-OpenShell-Sandbox": sandbox,
-      },
+      headers: controlHeaders(sandbox, { "content-type": "text/yaml" }),
       body: networkOnlyYaml,
     });
     expect(gen2Resp.status).toBe(200);
@@ -349,10 +362,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
     const fsMutatedYaml = mutateFilesystemReadOnly(networkOnlyYaml);
     const conflictResp = await SELF.fetch("https://smoke.example/_openshell/policy", {
       method: "POST",
-      headers: {
-        "content-type": "text/yaml",
-        "X-OpenShell-Sandbox": sandbox,
-      },
+      headers: controlHeaders(sandbox, { "content-type": "text/yaml" }),
       body: fsMutatedYaml,
     });
     expect(conflictResp.status).toBe(409);
@@ -369,7 +379,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
 
     // Confirm status still reports generation 2
     const statusResp = await SELF.fetch("https://smoke.example/_openshell/status", {
-      headers: { "X-OpenShell-Sandbox": sandbox },
+      headers: controlHeaders(sandbox),
     });
     const statusBody = (await statusResp.json()) as { generation: number; policyHash: string };
     expect(statusBody.generation).toBe(2);
@@ -377,7 +387,7 @@ describe("Cloudflare workerd Integration Smoke Test (DO SQLite + Wasm YAML Hot-R
 
     // Confirm OCSF 5019 retained_last_valid event was recorded
     const logsResp = await SELF.fetch("https://smoke.example/_openshell/logs", {
-      headers: { "X-OpenShell-Sandbox": sandbox },
+      headers: controlHeaders(sandbox),
     });
     expect(logsResp.status).toBe(200);
     const logsBody = (await logsResp.json()) as { events: OcsfEvent[] };

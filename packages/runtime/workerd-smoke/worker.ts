@@ -15,6 +15,7 @@ import {
 
 export interface SmokeEnv {
   SANDBOX: DurableObjectNamespace<SmokeSandboxDO>;
+  OPENSHELL_CONTROL_TOKEN?: string;
   AWS_ACCESS_KEY_ID: string;
   AWS_SECRET_ACCESS_KEY: string;
   AWS_SESSION_TOKEN: string;
@@ -68,6 +69,7 @@ export class SmokeSandboxDO extends DurableObject<SmokeEnv> {
       ctx,
       ir: INITIAL_POLICY_IR,
       sandboxName: "openshell-workerd-smoke",
+      controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN },
       yamlCompiler: WASM_COMPILER,
       providerYamls: [awsProviderYaml],
       createOutboundBinding: (props) =>

@@ -5,6 +5,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  ExecPrivilegeEscalationError,
   MAX_CLOUDFLARE_INTERCEPT_ENTRIES,
   OpenShellOutboundController,
   OpenShellSandboxController,
@@ -439,21 +440,48 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
     expect(mock2.inactivityTimeouts).toEqual([900_000]);
   });
 
-  it("serves all /_openshell/{status,policy,logs,exec,snapshot} control routes", async () => {
+  it("serves authenticated /_openshell/{status,policy,logs,exec,snapshot} control routes and rejects unauthenticated or privileged requests", async () => {
     const mock = createMockContainer();
     const { ctx } = createMockDurableObjectState(mock.container);
     const dummyBinding: FetcherLike = { fetch: async () => new Response("ok") };
+    const controlToken = "super-secret-control-token-123";
+    const authHeaders = { authorization: `Bearer ${controlToken}` };
 
-    const controller = new OpenShellSandboxController({
+    // 0. Controller without controlAuth fails closed with 503
+    const unconfigured = new OpenShellSandboxController({
       ctx,
       ir: sreIr,
       createOutboundBinding: () => dummyBinding,
     });
+    const unconfiguredRes = await unconfigured.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/status"),
+    );
+    expect(unconfiguredRes.status).toBe(503);
+
+    const controller = new OpenShellSandboxController({
+      ctx,
+      ir: sreIr,
+      controlAuth: { bearerToken: controlToken },
+      maxPolicyPayloadBytes: 64 * 1024,
+      createOutboundBinding: () => dummyBinding,
+    });
     await controller.ensureStarted();
+
+    // Missing or wrong Bearer token -> 401
+    const missingAuth = await controller.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/status"),
+    );
+    expect(missingAuth.status).toBe(401);
+    const wrongAuth = await controller.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/status", {
+        headers: { authorization: "Bearer wrong-token" },
+      }),
+    );
+    expect(wrongAuth.status).toBe(401);
 
     // GET /_openshell/status
     const statusRes = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/status"),
+      new Request("https://sandbox.internal/_openshell/status", { headers: authHeaders }),
     );
     expect(statusRes.status).toBe(200);
     const statusJson = (await statusRes.json()) as {
@@ -469,12 +497,22 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
 
     // GET /_openshell/policy
     const getPolicyRes = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/policy"),
+      new Request("https://sandbox.internal/_openshell/policy", { headers: authHeaders }),
     );
     expect(getPolicyRes.status).toBe(200);
     const getPolicyJson = (await getPolicyRes.json()) as { generation: number; policyHash: string };
     expect(getPolicyJson.generation).toBe(1);
     expect(getPolicyJson.policyHash).toBe(sreIr.policyHash);
+
+    // POST /_openshell/policy (oversized payload -> 413)
+    const oversizedRes = await controller.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/policy", {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: "x".repeat(70 * 1024),
+      }),
+    );
+    expect(oversizedRes.status).toBe(413);
 
     // POST /_openshell/policy (accepted network-only reload)
     const validReloadIr: PolicyIR = structuredClone(sreIr);
@@ -482,7 +520,7 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
     const postPolicyOk = await controller.handleControlRequest(
       new Request("https://sandbox.internal/_openshell/policy", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders, "content-type": "application/json" },
         body: JSON.stringify({ ir: validReloadIr }),
       }),
     );
@@ -498,7 +536,7 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
     const postPolicyConflict = await controller.handleControlRequest(
       new Request("https://sandbox.internal/_openshell/policy", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders, "content-type": "application/json" },
         body: JSON.stringify(invalidReloadIr),
       }),
     );
@@ -506,14 +544,16 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
 
     // GET /_openshell/logs?format=json|jsonl|shorthand
     const logsJsonRes = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/logs?format=json"),
+      new Request("https://sandbox.internal/_openshell/logs?format=json", { headers: authHeaders }),
     );
     expect(logsJsonRes.status).toBe(200);
     const logsJson = (await logsJsonRes.json()) as { events: OcsfEvent[] };
     expect(logsJson.events.length).toBeGreaterThanOrEqual(3);
 
     const logsJsonlRes = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/logs?format=jsonl&limit=2"),
+      new Request("https://sandbox.internal/_openshell/logs?format=jsonl&limit=2", {
+        headers: authHeaders,
+      }),
     );
     expect(logsJsonlRes.status).toBe(200);
     expect(logsJsonlRes.headers.get("content-type")).toContain("application/x-ndjson");
@@ -522,18 +562,20 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
     expect((JSON.parse(jsonlLines[0]!) as OcsfEvent).class_uid).toBeDefined();
 
     const logsShortRes = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/logs?format=shorthand"),
+      new Request("https://sandbox.internal/_openshell/logs?format=shorthand", {
+        headers: authHeaders,
+      }),
     );
     expect(logsShortRes.status).toBe(200);
     expect(logsShortRes.headers.get("content-type")).toContain("text/plain");
     const shorthandText = await logsShortRes.text();
     expect(shorthandText).toContain("CONFIG:LOG");
 
-    // POST /_openshell/exec
+    // POST /_openshell/exec defaults to policy non-root user ("sandbox")
     const execRes = await controller.handleControlRequest(
       new Request("https://sandbox.internal/_openshell/exec", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders, "content-type": "application/json" },
         body: JSON.stringify({ cmd: ["echo", "hello"] }),
       }),
     );
@@ -542,12 +584,26 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
     expect(execJson.pid).toBe(4242);
     expect(execJson.exitCode).toBe(0);
     expect(execJson.stdout).toBe("ran:echo hello");
+    expect(mock.execCalls[0]?.options?.user).toBe(sreIr.immutableStartup.process.runAsUser);
+
+    // POST /_openshell/exec with user="root" or "0" is rejected with 403
+    const rootExecRes = await controller.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/exec", {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({ cmd: ["id"], user: "root" }),
+      }),
+    );
+    expect(rootExecRes.status).toBe(403);
+    await expect(controller.exec(["id"], { user: "0:0" })).rejects.toThrow(
+      ExecPrivilegeEscalationError,
+    );
 
     // POST /_openshell/snapshot
     const snapRes = await controller.handleControlRequest(
       new Request("https://sandbox.internal/_openshell/snapshot", {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { ...authHeaders, "content-type": "application/json" },
         body: JSON.stringify({ name: "checkpoint-1" }),
       }),
     );
@@ -558,8 +614,76 @@ describe("Cloudflare Containers Durable Object & Outbound Controller Integration
 
     // Unknown route -> 404
     const notFound = await controller.handleControlRequest(
-      new Request("https://sandbox.internal/_openshell/unknown"),
+      new Request("https://sandbox.internal/_openshell/unknown", { headers: authHeaders }),
     );
     expect(notFound.status).toBe(404);
+  });
+
+  it("re-binds removed exact-host intercepts on hot-reload so revoked hosts immediately deny with 403", async () => {
+    const mock = createMockContainer();
+    const { ctx } = createMockDurableObjectState(mock.container);
+
+    // Construct an exact-host PolicyIR (no wildcard) with two hosts
+    const initialIr: PolicyIR = structuredClone(sreIr);
+    initialIr.intercepts = [
+      { kind: "https", target: "api.pagerduty.com", entriesUsed: 2, policyKeys: ["pagerduty"] },
+      {
+        kind: "https",
+        target: "mcp.telemetry.example.com",
+        entriesUsed: 2,
+        policyKeys: ["telemetry"],
+      },
+    ];
+
+    const controller = new OpenShellSandboxController({
+      ctx,
+      ir: initialIr,
+      controlAuth: { allowUnauthenticated: true },
+      // Intentionally construct a static-props handler (no getPolicyIR) to match WorkerEntrypoint ctx.props
+      createOutboundBinding: (props) =>
+        createOpenShellOutboundHandler({
+          env: {},
+          props,
+          upstreamFetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+        }),
+    });
+
+    await controller.ensureStarted();
+
+    // Find latest registered binding for api.pagerduty.com -> allowed before reload
+    const latestBindingFor = (target: string): FetcherLike => {
+      const match = mock.intercepts.toReversed().find((i) => i.target === target);
+      if (!match) {
+        throw new Error(`No intercept registered for ${target}`);
+      }
+      return match.binding;
+    };
+
+    const beforeResp = await latestBindingFor("api.pagerduty.com").fetch(
+      new Request("https://api.pagerduty.com/incidents/P12345", { method: "GET" }),
+    );
+    expect(beforeResp.status).toBe(200);
+
+    // Hot-reload removing api.pagerduty.com from both endpoints and intercepts
+    const revokedIr: PolicyIR = structuredClone(initialIr);
+    revokedIr.policyHash = "7".repeat(64);
+    revokedIr.endpoints = revokedIr.endpoints.filter((ep) => ep.host !== "api.pagerduty.com");
+    revokedIr.intercepts = [
+      {
+        kind: "https",
+        target: "mcp.telemetry.example.com",
+        entriesUsed: 2,
+        policyKeys: ["telemetry"],
+      },
+    ];
+
+    const reload = await controller.hotReloadPolicy(revokedIr);
+    expect(reload.ok).toBe(true);
+
+    // Verify api.pagerduty.com was re-bound to the new handler carrying revokedIr -> immediate 403
+    const afterResp = await latestBindingFor("api.pagerduty.com").fetch(
+      new Request("https://api.pagerduty.com/incidents/P12345", { method: "GET" }),
+    );
+    expect(afterResp.status).toBe(403);
   });
 });

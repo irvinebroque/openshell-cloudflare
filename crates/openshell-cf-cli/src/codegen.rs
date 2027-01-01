@@ -39,6 +39,7 @@ pub enum CodegenError {
 pub fn generate_project(
     ir: &PolicyIR,
     format_with_oxfmt: bool,
+    runtime_spec: Option<&str>,
 ) -> Result<GeneratedProject, CodegenError> {
     let mut files = BTreeMap::new();
     let mut oxc_verified_files = Vec::new();
@@ -88,7 +89,10 @@ pub fn generate_project(
         "container/openshell-bootstrap.sh".to_owned(),
         render_bootstrap_sh(ir),
     );
-    files.insert("package.json".to_owned(), render_package_json(ir)?);
+    files.insert(
+        "package.json".to_owned(),
+        render_package_json(ir, runtime_spec)?,
+    );
     files.insert("tsconfig.json".to_owned(), render_tsconfig_json()?);
 
     Ok(GeneratedProject {
@@ -97,13 +101,23 @@ pub fn generate_project(
     })
 }
 
+const CONTROL_TOKEN_SECRET: &str = "OPENSHELL_CONTROL_TOKEN";
+
+fn required_secrets_with_control_token(ir: &PolicyIR) -> Vec<String> {
+    let mut secrets = ir.secrets_required.clone();
+    if !secrets.iter().any(|s| s == CONTROL_TOKEN_SECRET) {
+        secrets.push(CONTROL_TOKEN_SECRET.to_owned());
+    }
+    secrets
+}
+
 fn is_managed_registry_digest(image: &str) -> bool {
     image.contains("@sha256:") && image.contains("registry.cloudflare.com/")
 }
 
 fn render_index_ts(ir: &PolicyIR) -> String {
     let mut extra_fields = String::new();
-    for secret in &ir.secrets_required {
+    for secret in required_secrets_with_control_token(ir) {
         let _ = writeln!(extra_fields, "  {secret}?: string;");
     }
     for fed in &ir.federated_credentials {
@@ -143,18 +157,21 @@ export class OpenShellOutboundHandler extends WorkerEntrypoint<Env, OutboundCont
 
 export class OpenShellSandboxDO extends DurableObject<Env> {{
   private readonly controller: OpenShellSandboxController;
+  private readonly ready: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {{
     super(ctx, env);
     this.controller = new OpenShellSandboxController({{
       ctx,
       ir: POLICY_IR,
+      controlAuth: {{ bearerToken: env.{control_token} }},
       createOutboundBinding: (props) => this.ctx.exports.OpenShellOutboundHandler({{ props }}),
     }});
-    void this.controller.onDurableObjectWake();
+    this.ready = this.controller.onDurableObjectWake();
   }}
 
   override async fetch(request: Request): Promise<Response> {{
+    await this.ready;
     return this.controller.handleControlRequest(request);
   }}
 }}
@@ -167,6 +184,7 @@ export default {{
 }};
 "#,
         policy_hash = ir.policy_hash,
+        control_token = CONTROL_TOKEN_SECRET,
     )
 }
 
@@ -282,10 +300,11 @@ fn render_wrangler_jsonc(ir: &PolicyIR) -> Result<String, CodegenError> {
         }),
     );
 
-    if !ir.secrets_required.is_empty() {
+    let required_secrets = required_secrets_with_control_token(ir);
+    if !required_secrets.is_empty() {
         cfg.insert(
             "secrets".to_owned(),
-            json!({ "required": ir.secrets_required }),
+            json!({ "required": required_secrets }),
         );
     }
 
@@ -329,7 +348,7 @@ fn render_cloudflare_config_ts(ir: &PolicyIR) -> String {
     };
 
     let mut env_lines = Vec::new();
-    for secret in &ir.secrets_required {
+    for secret in required_secrets_with_control_token(ir) {
         env_lines.push(format!("      {secret}: bindings.secret(),"));
     }
     for fed in &ir.federated_credentials {
@@ -926,7 +945,11 @@ fn synthesize_matcher_request(
     }
 }
 
-fn render_package_json(ir: &PolicyIR) -> Result<String, CodegenError> {
+fn render_package_json(
+    ir: &PolicyIR,
+    runtime_spec: Option<&str>,
+) -> Result<String, CodegenError> {
+    let runtime_version = runtime_spec.unwrap_or("^0.1.0");
     let pkg = json!({
         "name": ir.app_name,
         "version": "0.1.0",
@@ -939,7 +962,7 @@ fn render_package_json(ir: &PolicyIR) -> Result<String, CodegenError> {
             "typecheck": "tsc --noEmit"
         },
         "dependencies": {
-            "@openshell/cloudflare-runtime": "^0.1.0"
+            "@openshell/cloudflare-runtime": runtime_version
         },
         "devDependencies": {
             "@cloudflare/workers-types": "^4.20261230.0",
@@ -993,7 +1016,8 @@ mod tests {
     fn generates_and_oxc_verifies_complete_sre_project() {
         let ir = compile_policy_yaml(SRE_POLICY, &[AWS_PROVIDER], &CompileOptions::default())
             .expect("compile sre-agent");
-        let generated = generate_project(&ir, false).expect("codegen + oxc verification");
+        let generated = generate_project(&ir, false, Some("file:../packages/runtime"))
+            .expect("codegen + oxc verification");
 
         assert_eq!(
             generated.oxc_verified_files,
@@ -1018,11 +1042,16 @@ mod tests {
             );
         }
 
-        let index_lines = generated.files["src/index.ts"].lines().count();
+        let index_ts = &generated.files["src/index.ts"];
+        let index_lines = index_ts.lines().count();
         assert!(
-            index_lines <= 60,
+            index_lines <= 65,
             "src/index.ts should be ultra-clean and concise (got {index_lines} lines)"
         );
+        assert!(index_ts.contains("controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN }"));
+        assert!(generated.files["wrangler.jsonc"].contains("OPENSHELL_CONTROL_TOKEN"));
+        assert!(generated.files["cloudflare.config.ts"].contains("OPENSHELL_CONTROL_TOKEN"));
+        assert!(generated.files["package.json"].contains("file:../packages/runtime"));
 
         let tests_ts = &generated.files["tests/policy.test.ts"];
         assert!(tests_ts.contains("169.254.169.254"));

@@ -327,4 +327,103 @@ describe("Cross-Language Rust -> PolicyIR JSON Schema -> TypeScript Runtime E2E"
     assertMatchesPolicyIrSchema(compiledIr, "compiled policy.ir.json");
     expect(compiledIr.appName).toBe("sre-agent-e2e");
   });
+
+  it("streams text/event-stream (SSE) responses unbuffered and enforces bounded request/response inspection caps", async () => {
+    // 1. SSE stream must not block waiting for EOF even when response middlewares are active
+    let streamController: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const sseStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        streamController = controller;
+        controller.enqueue(new TextEncoder().encode("data: token-1\n\n"));
+      },
+    });
+
+    const sseEngine = new OpenShellRuntimeEngine({
+      ir: sreIr,
+      sandboxId: "sbx-sse",
+      sandboxName: "sre-sse",
+      resolveSecret: () => undefined,
+      maxInspectRequestBytes: 128,
+      maxInspectResponseBytes: 128,
+      upstreamFetch: async () =>
+        new Response(sseStream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        }),
+    });
+
+    const sseDecision = await sseEngine.handleRequest(
+      new Request("https://api.pagerduty.com/incidents/P12345", { method: "GET" }),
+    );
+    expect(sseDecision.allowed).toBe(true);
+    expect(sseDecision.response.status).toBe(200);
+    // Stream is still open and readable chunk-by-chunk
+    const reader = sseDecision.response.body!.getReader();
+    const firstChunk = await reader.read();
+    expect(new TextDecoder().decode(firstChunk.value)).toBe("data: token-1\n\n");
+    streamController?.close();
+    await reader.cancel();
+
+    // 2. Oversized fail_closed JSON response -> 502 middleware_response_too_large
+    const largeRespEngine = new OpenShellRuntimeEngine({
+      ir: sreIr,
+      sandboxId: "sbx-large-resp",
+      sandboxName: "sre-large-resp",
+      resolveSecret: () => undefined,
+      maxInspectResponseBytes: 64,
+      upstreamFetch: async () =>
+        new Response(JSON.stringify({ data: "x".repeat(256) }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+    });
+
+    const largeRespDecision = await largeRespEngine.handleRequest(
+      new Request("https://api.pagerduty.com/incidents/P12345", { method: "GET" }),
+    );
+    expect(largeRespDecision.allowed).toBe(false);
+    expect(largeRespDecision.response.status).toBe(502);
+
+    // 3. Oversized fail_open response with declared Content-Length passes through unbuffered
+    const failOpenIr: PolicyIR = structuredClone(sreIr);
+    for (const mw of failOpenIr.middlewares) {
+      mw.onError = "fail_open";
+    }
+    const largePayload = JSON.stringify({ data: "y".repeat(256) });
+    const failOpenEngine = new OpenShellRuntimeEngine({
+      ir: failOpenIr,
+      sandboxId: "sbx-fail-open",
+      sandboxName: "sre-fail-open",
+      resolveSecret: () => undefined,
+      maxInspectResponseBytes: 64,
+      upstreamFetch: async () =>
+        new Response(largePayload, {
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(largePayload.length),
+          },
+        }),
+    });
+    const failOpenDecision = await failOpenEngine.handleRequest(
+      new Request("https://api.pagerduty.com/incidents/P12345", { method: "GET" }),
+    );
+    expect(failOpenDecision.allowed).toBe(true);
+    expect(failOpenDecision.response.status).toBe(200);
+    expect(await failOpenDecision.response.text()).toBe(largePayload);
+
+    // 4. Oversized request body under inspection -> 413 request_body_too_large
+    const largeReqDecision = await sseEngine.handleRequest(
+      new Request("https://mcp.telemetry.example.com/mcp", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "mcp-protocol-version": "2025-11-25",
+        },
+        body: JSON.stringify({ payload: "z".repeat(512) }),
+      }),
+    );
+    expect(largeReqDecision.allowed).toBe(false);
+    expect(largeReqDecision.response.status).toBe(413);
+  });
 });

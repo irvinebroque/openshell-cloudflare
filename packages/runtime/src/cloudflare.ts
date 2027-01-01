@@ -11,6 +11,7 @@
 import type { SecretResolver } from "./credentials.js";
 import {
   OpenShellRuntimeEngine,
+  readBoundedBodyBytes,
   type FederatedFetcher,
   type OutboundDecisionResult,
 } from "./engine.js";
@@ -36,9 +37,60 @@ export interface YamlPolicyCompiler {
 }
 
 export const MAX_CLOUDFLARE_INTERCEPT_ENTRIES = 128;
+export const DEFAULT_MAX_POLICY_PAYLOAD_BYTES = 1024 * 1024;
 const POLICY_STORAGE_KEY = "openshell:policy_ir";
 const SNAPSHOTS_STORAGE_KEY = "openshell:snapshots";
 const DEFAULT_MAX_LOG_EVENTS = 1000;
+
+const controlTextEncoder = new TextEncoder();
+const controlTextDecoder = new TextDecoder("utf-8", { fatal: false });
+
+/**
+ * Constant-time UTF-8 string comparison for control-plane bearer tokens.
+ */
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bytesA = controlTextEncoder.encode(a);
+  const bytesB = controlTextEncoder.encode(b);
+  const maxLen = Math.max(bytesA.byteLength, bytesB.byteLength);
+  let diff = bytesA.byteLength ^ bytesB.byteLength;
+  for (let i = 0; i < maxLen; i += 1) {
+    diff |= (bytesA[i] ?? 0) ^ (bytesB[i] ?? 0);
+  }
+  return diff === 0;
+}
+
+function isRootUserSpec(user: string): boolean {
+  const trimmed = user.trim().toLowerCase();
+  const colonIdx = trimmed.indexOf(":");
+  const baseUser = colonIdx === -1 ? trimmed : trimmed.slice(0, colonIdx).trim();
+  return baseUser === "root" || baseUser === "0";
+}
+
+async function readBoundedUtf8Body(
+  request: Request,
+  maxBytes: number,
+): Promise<{ ok: true; text: string } | { ok: false; byteLength: number }> {
+  const res = await readBoundedBodyBytes(request, maxBytes);
+  if (!res.ok) {
+    return res;
+  }
+  return { ok: true, text: controlTextDecoder.decode(res.bytes) };
+}
+
+/**
+ * Thrown when `exec()` attempts to escalate privileges to `root` (`0`) under a
+ * non-root OpenShell `process` policy.
+ */
+export class ExecPrivilegeEscalationError extends Error {
+  readonly code = "exec_privilege_escalation_denied";
+
+  constructor(requestedUser: string, policyUser: string) {
+    super(
+      `Cannot exec as '${requestedUser}': startup-immutable process policy requires non-root user '${policyUser}'`,
+    );
+    this.name = "ExecPrivilegeEscalationError";
+  }
+}
 
 // ---------------------------------------------------------------------------
 // 1. Structural Cloudflare Workers & Container Interfaces
@@ -372,12 +424,30 @@ export interface HotReloadResult {
   event: OcsfEvent;
 }
 
+export type ControlPlaneAuth =
+  | {
+      /** Require `Authorization: Bearer <token>` (compared in constant time). Fails closed with 503 if unset/blank. */
+      bearerToken: string | undefined;
+    }
+  | {
+      /** Custom authorizer (e.g., Cloudflare Access JWT verification or mTLS). */
+      authorize: (request: Request) => boolean | Promise<boolean>;
+    }
+  | {
+      /** Explicit opt-in for internal-only Durable Objects or local unit tests. */
+      allowUnauthenticated: true;
+    };
+
 export interface OpenShellSandboxControllerOptions {
   ctx: DurableObjectStateLike;
   ir: PolicyIR;
   sandboxName?: string;
   hostname?: string;
   createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  /** Control-plane authentication for `/_openshell/*` routes. Fails closed (503) if omitted. */
+  controlAuth?: ControlPlaneAuth;
+  /** Maximum byte length accepted by `POST /_openshell/policy` (default: 1 MiB). */
+  maxPolicyPayloadBytes?: number;
   /** Optional Wasm YAML compiler (`OpenShellWasmCompiler`) enabling raw `text/yaml` hot-reloads on `POST /_openshell/policy`. */
   yamlCompiler?: YamlPolicyCompiler;
   /** Optional provider profile YAMLs composed during live Wasm YAML hot-reloads. */
@@ -385,6 +455,13 @@ export interface OpenShellSandboxControllerOptions {
   onEvent?: (event: OcsfEvent) => void;
   maxLogEvents?: number;
   allowVmScopedBinaries?: boolean;
+}
+
+interface RegisteredInterceptRecord {
+  kind: "http" | "all-http" | "https";
+  target?: string;
+  entriesUsed: number;
+  source: "custom" | "policy";
 }
 
 function estimateInterceptEntries(spec: {
@@ -413,9 +490,9 @@ function interceptKey(kind: "http" | "all-http" | "https", target?: string): str
  * - First-match intercept ordering (`customIntercepts` before `ir.intercepts`, <= 128 entries)
  * - Fail-closed `start({ enableInternet: false })` with trust & placeholder env
  * - `onDurableObjectWake()` restoring `setInactivityTimeout()` & persisted `PolicyIR`
- * - `exec()` auto-injecting `trustEnv` + `placeholderEnv`
- * - `hotReloadPolicy()` verifying `immutableStartup` + emitting OCSF `5019`
- * - `/_openshell/{status,policy,logs,exec,snapshot}` control routes (JSON IR or Wasm YAML)
+ * - `exec()` auto-injecting `trustEnv` + `placeholderEnv` and enforcing non-root policy user
+ * - `hotReloadPolicy()` verifying `immutableStartup`, re-binding removed hosts, and emitting OCSF `5019`
+ * - Authenticated `/_openshell/{status,policy,logs,exec,snapshot}` control routes (JSON IR or Wasm YAML)
  */
 export class OpenShellSandboxController {
   private readonly ctx: DurableObjectStateLike;
@@ -423,6 +500,8 @@ export class OpenShellSandboxController {
   private readonly sandboxName: string;
   private readonly deviceContext: OcsfDeviceContext;
   private readonly createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  private readonly controlAuth?: ControlPlaneAuth;
+  private readonly maxPolicyPayloadBytes: number;
   private readonly yamlCompiler?: YamlPolicyCompiler;
   private readonly providerYamls: string[];
   private readonly onEvent?: (event: OcsfEvent) => void;
@@ -431,7 +510,7 @@ export class OpenShellSandboxController {
 
   private activeIr: PolicyIR;
   private readonly logs: OcsfEvent[] = [];
-  private readonly registeredIntercepts = new Map<string, number>();
+  private readonly registeredIntercepts = new Map<string, RegisteredInterceptRecord>();
 
   constructor(options: OpenShellSandboxControllerOptions) {
     assertValidPolicyIR(options.ir);
@@ -445,6 +524,8 @@ export class OpenShellSandboxController {
       hostname: options.hostname,
     };
     this.createOutboundBinding = options.createOutboundBinding;
+    this.controlAuth = options.controlAuth;
+    this.maxPolicyPayloadBytes = options.maxPolicyPayloadBytes ?? DEFAULT_MAX_POLICY_PAYLOAD_BYTES;
     this.yamlCompiler = options.yamlCompiler;
     this.providerYamls = options.providerYamls ?? [];
     this.onEvent = options.onEvent;
@@ -470,8 +551,8 @@ export class OpenShellSandboxController {
 
   getInterceptEntriesUsed(): number {
     let total = 0;
-    for (const count of this.registeredIntercepts.values()) {
-      total += count;
+    for (const record of this.registeredIntercepts.values()) {
+      total += record.entriesUsed;
     }
     return total;
   }
@@ -506,7 +587,10 @@ export class OpenShellSandboxController {
     customIntercepts: CustomInterceptSpec[] = [],
   ): Promise<void> {
     const outboundBinding = this.createOutboundBinding(this.buildOutboundProps());
-    const planned = new Map<string, number>(this.registeredIntercepts);
+    const planned = new Map<string, number>();
+    for (const [k, rec] of this.registeredIntercepts.entries()) {
+      planned.set(k, rec.entriesUsed);
+    }
     for (const custom of customIntercepts) {
       const k = interceptKey(custom.kind, custom.target);
       if (!planned.has(k)) {
@@ -530,7 +614,22 @@ export class OpenShellSandboxController {
       );
     }
 
-    // Strict first-match ordering: custom intercepts first, then PolicyIR intercepts.
+    const activePolicyKeys = new Set(
+      this.activeIr.intercepts.map((entry) => interceptKey(entry.kind, entry.target)),
+    );
+
+    // Re-bind previously registered policy targets that were removed in a hot-reload
+    // so stale outbound bindings (carrying an older PolicyIR in ctx.props) cannot
+    // continue allowing revoked hosts.
+    const revokedPolicyTargets: RegisteredInterceptRecord[] = [];
+    for (const [k, rec] of this.registeredIntercepts.entries()) {
+      if (rec.source === "policy" && !activePolicyKeys.has(k)) {
+        revokedPolicyTargets.push(rec);
+      }
+    }
+
+    // Strict first-match ordering: custom intercepts first, then active PolicyIR intercepts,
+    // then revoked policy targets rebound to the latest deny-by-default outboundBinding.
     const steps: Array<() => Promise<void>> = [
       ...customIntercepts.map(
         (custom) => () =>
@@ -540,6 +639,7 @@ export class OpenShellSandboxController {
             custom.target,
             custom.binding,
             estimateInterceptEntries(custom),
+            "custom",
           ),
       ),
       ...this.activeIr.intercepts.map(
@@ -550,6 +650,18 @@ export class OpenShellSandboxController {
             entry.target,
             outboundBinding,
             estimateInterceptEntries(entry),
+            "policy",
+          ),
+      ),
+      ...revokedPolicyTargets.map(
+        (revoked) => () =>
+          this.applyIntercept(
+            container,
+            revoked.kind,
+            revoked.target,
+            outboundBinding,
+            revoked.entriesUsed,
+            "policy",
           ),
       ),
     ];
@@ -563,6 +675,7 @@ export class OpenShellSandboxController {
     target: string | undefined,
     binding: FetcherLike,
     entriesUsed: number,
+    source: "custom" | "policy",
   ): Promise<void> {
     if (kind === "all-http") {
       await container.interceptAllOutboundHttp(binding);
@@ -573,7 +686,7 @@ export class OpenShellSandboxController {
     }
     const k = interceptKey(kind, target);
     if (!this.registeredIntercepts.has(k)) {
-      this.registeredIntercepts.set(k, entriesUsed);
+      this.registeredIntercepts.set(k, { kind, target, entriesUsed, source });
     }
   }
 
@@ -658,7 +771,76 @@ export class OpenShellSandboxController {
     if (!container.running) {
       throw new Error("Cannot exec(): container is not running (call ensureStarted() first)");
     }
-    return container.exec(cmd, { ...opts, env: this.buildMergedEnv(opts?.env) });
+    const policyUser = this.activeIr.immutableStartup.process.runAsUser;
+    const requestedUser = opts?.user?.trim();
+    const effectiveUser = requestedUser && requestedUser.length > 0 ? requestedUser : policyUser;
+    if (!isRootUserSpec(policyUser) && isRootUserSpec(effectiveUser)) {
+      throw new ExecPrivilegeEscalationError(effectiveUser, policyUser);
+    }
+    return container.exec(cmd, {
+      ...opts,
+      user: effectiveUser,
+      env: this.buildMergedEnv(opts?.env),
+    });
+  }
+
+  private async authorizeControlRequest(request: Request): Promise<Response | null> {
+    if (!this.controlAuth) {
+      return Response.json(
+        {
+          error: "control_auth_unconfigured",
+          message:
+            "Control plane routes are disabled until controlAuth is configured on OpenShellSandboxController",
+        },
+        { status: 503 },
+      );
+    }
+
+    if ("allowUnauthenticated" in this.controlAuth) {
+      return null;
+    }
+
+    if ("authorize" in this.controlAuth) {
+      const ok = await this.controlAuth.authorize(request);
+      if (!ok) {
+        return Response.json(
+          { error: "unauthorized", message: "Control plane authorization failed" },
+          { status: 401, headers: { "www-authenticate": "Bearer" } },
+        );
+      }
+      return null;
+    }
+
+    const expectedToken = this.controlAuth.bearerToken;
+    if (!expectedToken || expectedToken.trim().length === 0) {
+      return Response.json(
+        {
+          error: "control_auth_unconfigured",
+          message: "Control plane bearer token secret is not configured",
+        },
+        { status: 503 },
+      );
+    }
+
+    const authHeader = request.headers.get("authorization") ?? "";
+    const spaceIdx = authHeader.indexOf(" ");
+    const scheme = spaceIdx === -1 ? "" : authHeader.slice(0, spaceIdx).toLowerCase();
+    const presented = spaceIdx === -1 ? "" : authHeader.slice(spaceIdx + 1).trim();
+
+    if (
+      scheme !== "bearer" ||
+      presented.length === 0 ||
+      !timingSafeStringEqual(presented, expectedToken)
+    ) {
+      return Response.json(
+        {
+          error: "unauthorized",
+          message: "Valid Bearer token required for /_openshell/* control routes",
+        },
+        { status: 401, headers: { "www-authenticate": "Bearer" } },
+      );
+    }
+    return null;
   }
 
   async hotReloadPolicy(candidateIr: PolicyIR): Promise<HotReloadResult> {
@@ -719,6 +901,11 @@ export class OpenShellSandboxController {
   }
 
   async handleControlRequest(request: Request): Promise<Response> {
+    const authError = await this.authorizeControlRequest(request);
+    if (authError) {
+      return authError;
+    }
+
     const url = new URL(request.url);
     const method = request.method.toUpperCase();
     const path = url.pathname;
@@ -749,6 +936,18 @@ export class OpenShellSandboxController {
 
     if (path === "/_openshell/policy" && method === "POST") {
       const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+      const rawBody = await readBoundedUtf8Body(request, this.maxPolicyPayloadBytes);
+      if (!rawBody.ok) {
+        return Response.json(
+          {
+            ok: false,
+            error: "payload_too_large",
+            message: `Policy payload exceeds maximum allowed size of ${this.maxPolicyPayloadBytes} bytes`,
+          },
+          { status: 413 },
+        );
+      }
+
       let candidate: unknown;
 
       if (contentType.includes("yaml") || contentType.startsWith("text/plain")) {
@@ -762,9 +961,8 @@ export class OpenShellSandboxController {
             { status: 415 },
           );
         }
-        const yamlText = await request.text();
         const compiled = this.yamlCompiler.compilePolicyYaml({
-          policyYaml: yamlText,
+          policyYaml: rawBody.text,
           providerYamls: this.providerYamls,
           options: {
             mode: this.activeIr.mode,
@@ -803,7 +1001,7 @@ export class OpenShellSandboxController {
       } else {
         let body: unknown;
         try {
-          body = await request.json();
+          body = JSON.parse(rawBody.text) as unknown;
         } catch {
           return Response.json(
             { error: "invalid_json", message: "Request body must be valid JSON" },
@@ -905,11 +1103,19 @@ export class OpenShellSandboxController {
         env?: Record<string, string>;
         user?: string;
       };
-      const proc = await this.exec(payload.cmd, {
-        cwd: payload.cwd,
-        env: payload.env,
-        user: payload.user,
-      });
+      let proc: ExecProcessLike;
+      try {
+        proc = await this.exec(payload.cmd, {
+          cwd: payload.cwd,
+          env: payload.env,
+          user: payload.user,
+        });
+      } catch (err) {
+        if (err instanceof ExecPrivilegeEscalationError) {
+          return Response.json({ error: err.code, message: err.message }, { status: 403 });
+        }
+        throw err;
+      }
       const out = await proc.output();
       const decoder = new TextDecoder("utf-8", { fatal: false });
       return Response.json({

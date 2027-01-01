@@ -50,6 +50,8 @@ describe("Generated Cloudflare Project End-to-End Smoke Test", () => {
         path.join(REPO_ROOT, "examples/providers/aws.yaml"),
         "--name",
         "sre-smoke",
+        "--runtime-spec",
+        `file:${RUNTIME_PKG_DIR}`,
         "-o",
         outDir,
       ],
@@ -61,6 +63,15 @@ describe("Generated Cloudflare Project End-to-End Smoke Test", () => {
     const policyTestPath = path.join(outDir, "tests/policy.test.ts");
     expect(fs.existsSync(indexTsPath)).toBe(true);
     expect(fs.existsSync(policyTestPath)).toBe(true);
+
+    const indexSource = fs.readFileSync(indexTsPath, "utf8");
+    expect(indexSource).toContain("controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN }");
+    const wranglerSource = fs.readFileSync(path.join(outDir, "wrangler.jsonc"), "utf8");
+    expect(wranglerSource).toContain("OPENSHELL_CONTROL_TOKEN");
+    const pkgJson = JSON.parse(fs.readFileSync(path.join(outDir, "package.json"), "utf8")) as {
+      dependencies: Record<string, string>;
+    };
+    expect(pkgJson.dependencies["@openshell/cloudflare-runtime"]).toBe(`file:${RUNTIME_PKG_DIR}`);
 
     const policyTestSource = fs.readFileSync(policyTestPath, "utf8");
     expect(policyTestSource).toContain("// SPDX-License-Identifier: Apache-2.0");

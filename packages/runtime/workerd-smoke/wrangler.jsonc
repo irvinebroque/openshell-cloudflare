@@ -30,6 +30,7 @@
     },
   ],
   "vars": {
+    "OPENSHELL_CONTROL_TOKEN": "workerd-smoke-control-token",
     "AWS_ACCESS_KEY_ID": "AKIAIOSFODNN7EXAMPLE",
     "AWS_SECRET_ACCESS_KEY": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
     "AWS_SESSION_TOKEN": "FwoGZXIvYXdzEBYaDTestSessionToken",

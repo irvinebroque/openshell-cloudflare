@@ -112,6 +112,10 @@ enum Commands {
         #[arg(long = "dockerfile")]
         dockerfile: Option<String>,
 
+        /// Override `@openshell/cloudflare-runtime` dependency specifier in generated `package.json` (e.g. `file:../packages/runtime` or a local `.tgz`).
+        #[arg(long = "runtime-spec")]
+        runtime_spec: Option<String>,
+
         /// Format generated TypeScript files with `oxfmt` if available in PATH.
         #[arg(long = "format")]
         format: bool,
@@ -152,8 +156,17 @@ fn run(cli: Cli) -> Result<ExitCode, String> {
             name,
             image,
             dockerfile,
+            runtime_spec,
             format,
-        } => cmd_compile(&common, &out_dir, name, image, dockerfile, format),
+        } => cmd_compile(
+            &common,
+            &out_dir,
+            name,
+            image,
+            dockerfile,
+            runtime_spec.as_deref(),
+            format,
+        ),
         Commands::Diff {
             current,
             candidate,
@@ -274,6 +287,7 @@ fn cmd_compile(
     name: Option<String>,
     image: Option<String>,
     dockerfile: Option<String>,
+    runtime_spec: Option<&str>,
     format_ts: bool,
 ) -> Result<ExitCode, String> {
     let ir = load_and_compile(args, name, image, dockerfile)?;
@@ -286,7 +300,8 @@ fn cmd_compile(
         return Ok(ExitCode::from(2));
     }
 
-    let project = codegen::generate_project(&ir, format_ts).map_err(|e| e.to_string())?;
+    let project =
+        codegen::generate_project(&ir, format_ts, runtime_spec).map_err(|e| e.to_string())?;
 
     for (rel_path, content) in &project.files {
         let full_path = out_dir.join(rel_path);

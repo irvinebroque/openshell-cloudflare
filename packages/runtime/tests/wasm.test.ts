@@ -172,11 +172,23 @@ describe("OpenShell Wasm Compiler + Live YAML Hot-Reload", () => {
     const controller = new OpenShellSandboxController({
       ctx,
       ir: initial.ir,
+      controlAuth: { allowUnauthenticated: true },
+      maxPolicyPayloadBytes: 64 * 1024,
       yamlCompiler: compiler,
       providerYamls: [AWS_PROVIDER_YAML],
       createOutboundBinding: () => dummyBinding,
       onEvent: (ev) => events.push(ev),
     });
+
+    // 0. Oversized YAML body -> HTTP 413 before entering Wasm linear memory
+    const oversizedYamlResp = await controller.handleControlRequest(
+      new Request("https://sandbox.internal/_openshell/policy", {
+        method: "POST",
+        headers: { "content-type": "text/yaml; charset=utf-8" },
+        body: `# ${"a".repeat(70 * 1024)}\n`,
+      }),
+    );
+    expect(oversizedYamlResp.status).toBe(413);
 
     // 1. Valid network-only YAML edit -> HTTP 200, generation 2, persisted to storage, OCSF 5019 enabled
     const networkOnlyYaml = appendStatuspageEndpoint(SRE_POLICY_YAML);

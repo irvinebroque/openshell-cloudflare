@@ -86,6 +86,24 @@ function applyLiteralTerm(
 }
 
 /**
+ * Return matching middlewares for `hostname` sorted in deterministic execution order.
+ */
+export function getMatchingMiddlewares(
+  middlewares: readonly MiddlewareIr[],
+  hostname: string,
+): MiddlewareIr[] {
+  if (middlewares.length === 0) {
+    return [];
+  }
+  return middlewares
+    .filter((mw) => middlewareMatchesHost(mw, hostname))
+    .toSorted((a, b) => {
+      const orderDiff = a.order - b.order;
+      return orderDiff !== 0 ? orderDiff : a.key.localeCompare(b.key);
+    });
+}
+
+/**
  * Execute matching `MiddlewareIr` entries in ascending `order` (tie-broken by
  * `key`) for the given `hostname` and `phase` (`"request"` or `"response"`).
  */
@@ -100,16 +118,10 @@ export function runMiddlewares(
   let modified = false;
   const invocations: MiddlewareInvocation[] = [];
 
-  if (middlewares.length === 0) {
+  const ordered = getMatchingMiddlewares(middlewares, hostname);
+  if (ordered.length === 0) {
     return { blocked: false, status: 200, modified, headers, bodyText, invocations };
   }
-
-  const ordered = middlewares
-    .filter((mw) => middlewareMatchesHost(mw, hostname))
-    .toSorted((a, b) => {
-      const orderDiff = a.order - b.order;
-      return orderDiff !== 0 ? orderDiff : a.key.localeCompare(b.key);
-    });
 
   for (const mw of ordered) {
     const onError = mw.onError;

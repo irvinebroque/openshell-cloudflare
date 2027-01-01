@@ -44,7 +44,7 @@ import {
   normalizeHostname,
   normalizeRequestPath,
 } from "./match.js";
-import { runMiddlewares } from "./middleware.js";
+import { getMatchingMiddlewares, runMiddlewares } from "./middleware.js";
 import {
   createCredentialEndpointMismatchFinding,
   createCredentialPlacementMismatchFinding,
@@ -56,6 +56,9 @@ import {
 } from "./ocsf.js";
 
 const NON_WS_HTTP_L7_PROTOCOLS = new Set<string>(["rest", "graphql", "mcp", "json-rpc"]);
+
+export const DEFAULT_MAX_INSPECT_REQUEST_BYTES = 2 * 1024 * 1024;
+export const DEFAULT_MAX_INSPECT_RESPONSE_BYTES = 1 * 1024 * 1024;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: false });
@@ -73,6 +76,10 @@ export interface OpenShellRuntimeEngineOptions {
   onEvent?: (event: OcsfEvent) => void;
   allowVmScopedBinaries?: boolean;
   expectedSniHost?: string;
+  /** Maximum request body bytes buffered for L7/middleware/credential inspection (default: 2 MiB). */
+  maxInspectRequestBytes?: number;
+  /** Maximum response body bytes buffered for response-phase middleware inspection (default: 1 MiB). */
+  maxInspectResponseBytes?: number;
 }
 
 export interface OutboundDecisionResult {
@@ -121,6 +128,10 @@ function isTextLikeResponse(contentType: string | null): boolean {
     return false;
   }
   const lower = contentType.split(";")[0]!.trim().toLowerCase();
+  // Never buffer long-lived Server-Sent Events (SSE) streams such as LLM token streams.
+  if (lower === "text/event-stream") {
+    return false;
+  }
   return (
     lower.startsWith("text/") ||
     lower === "application/json" ||
@@ -130,6 +141,75 @@ function isTextLikeResponse(contentType: string | null): boolean {
     lower === "application/x-www-form-urlencoded" ||
     lower === "application/javascript"
   );
+}
+
+function parseDeclaredContentLength(headers: Headers): number | null {
+  const raw = headers.get("content-length");
+  if (raw === null) {
+    return null;
+  }
+  const parsed = Number(raw.trim());
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+export async function readBoundedBodyBytes(
+  source: Request | Response,
+  maxBytes: number,
+): Promise<{ ok: true; bytes: Uint8Array } | { ok: false; byteLength: number }> {
+  const declared = parseDeclaredContentLength(source.headers);
+  if (declared !== null && declared > maxBytes) {
+    if (source.body) {
+      await source.body.cancel().catch(() => {});
+    }
+    return { ok: false, byteLength: declared };
+  }
+
+  if (!source.body) {
+    const buf = new Uint8Array(await source.arrayBuffer());
+    if (buf.byteLength > maxBytes) {
+      return { ok: false, byteLength: buf.byteLength };
+    }
+    return { ok: true, bytes: buf };
+  }
+
+  const reader = source.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  const pump = async (): Promise<boolean> => {
+    const { done, value } = await reader.read();
+    if (done) {
+      return true;
+    }
+    if (value && value.byteLength > 0) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        return false;
+      }
+      chunks.push(value);
+    }
+    return pump();
+  };
+
+  let withinLimit: boolean;
+  try {
+    withinLimit = await pump();
+  } finally {
+    reader.releaseLock();
+  }
+
+  if (!withinLimit) {
+    return { ok: false, byteLength: total };
+  }
+
+  const combined = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    combined.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return { ok: true, bytes: combined };
 }
 
 function jsonErrorResponse(status: number, error: string, message: string): Response {
@@ -148,6 +228,8 @@ export class OpenShellRuntimeEngine {
   private readonly onEvent?: (event: OcsfEvent) => void;
   private readonly allowVmScopedBinaries: boolean;
   private readonly expectedSniHost?: string;
+  private readonly maxInspectRequestBytes: number;
+  private readonly maxInspectResponseBytes: number;
 
   constructor(options: OpenShellRuntimeEngineOptions) {
     assertValidPolicyIR(options.ir);
@@ -163,6 +245,10 @@ export class OpenShellRuntimeEngine {
     this.onEvent = options.onEvent;
     this.allowVmScopedBinaries = options.allowVmScopedBinaries ?? true;
     this.expectedSniHost = options.expectedSniHost;
+    this.maxInspectRequestBytes =
+      options.maxInspectRequestBytes ?? DEFAULT_MAX_INSPECT_REQUEST_BYTES;
+    this.maxInspectResponseBytes =
+      options.maxInspectResponseBytes ?? DEFAULT_MAX_INSPECT_RESPONSE_BYTES;
   }
 
   getPolicyIR(): PolicyIR {
@@ -675,8 +761,9 @@ export class OpenShellRuntimeEngine {
       };
     }
 
-    // 6. Buffer request body once when required for L7, middlewares, credentials, or SigV4
-    const hasMiddlewares = ir.middlewares.length > 0;
+    // 6. Buffer request body once (bounded) when required for L7, middlewares, credentials, or SigV4
+    const matchingMiddlewares = getMatchingMiddlewares(ir.middlewares, hostname);
+    const hasMiddlewares = matchingMiddlewares.length > 0;
     const needsBodyInspection =
       ep.protocol === "graphql" ||
       ep.protocol === "mcp" ||
@@ -691,9 +778,44 @@ export class OpenShellRuntimeEngine {
     let bodyText: string | undefined;
 
     if (needsBodyInspection && method !== "GET" && method !== "HEAD" && request.body !== null) {
-      const buf = await request.arrayBuffer();
-      if (buf.byteLength > 0) {
-        bodyBytes = new Uint8Array(buf);
+      const readRes = await readBoundedBodyBytes(request, this.maxInspectRequestBytes);
+      if (!readRes.ok) {
+        const msg = `Outbound request body (${readRes.byteLength} bytes) exceeds inspection limit (${this.maxInspectRequestBytes} bytes)`;
+        emit(
+          createHttpActivityEvent({
+            context: this.deviceContext,
+            severityId: 3,
+            statusId: 2,
+            actionId: 2,
+            dispositionId: 2,
+            message: msg,
+            statusDetail: "request_body_too_large",
+            method,
+            scheme,
+            hostname,
+            port,
+            path: normalizedPath,
+            responseCode: 413,
+            firewallRuleName: policyName,
+            firewallRuleType: "mechanistic",
+            generation: ir.generation,
+            policyHash: ir.policyHash,
+            matchedPolicies,
+            correlationUid: correlationId,
+            requestSequence: nextSeq(),
+          }),
+        );
+        return {
+          response: jsonErrorResponse(413, "request_body_too_large", msg),
+          allowed: false,
+          policyName,
+          matchedPolicies,
+          events,
+          correlationId,
+        };
+      }
+      if (readRes.bytes.byteLength > 0) {
+        bodyBytes = readRes.bytes;
         bodyText = textDecoder.decode(bodyBytes);
       }
     }
@@ -1093,65 +1215,113 @@ export class OpenShellRuntimeEngine {
 
     let finalResponse = rawResponse;
 
-    // 14. Response-phase middlewares
+    // 14. Response-phase middlewares (SSE excluded via isTextLikeResponse; strictly bounded)
     if (hasMiddlewares && isTextLikeResponse(finalResponse.headers.get("content-type"))) {
-      const respBodyText = await finalResponse.text();
-      const respMw = runMiddlewares(ir.middlewares, hostname, "response", {
-        headers: finalResponse.headers,
-        bodyText: respBodyText,
-      });
+      const allFailOpen = matchingMiddlewares.every((mw) => mw.onError === "fail_open");
+      const declaredLen = parseDeclaredContentLength(finalResponse.headers);
 
-      if (respMw.blocked) {
-        emit(
-          createHttpActivityEvent({
-            context: this.deviceContext,
-            severityId: 3,
-            statusId: 2,
-            actionId: 2,
-            dispositionId: 2,
-            message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${respMw.reason ?? "middleware_blocked"}`,
-            statusDetail: respMw.reason ?? "middleware_blocked",
-            method,
-            scheme,
-            hostname,
-            port,
-            path: normalizedPath,
-            resolvedSlots: credRes.resolvedPathSlots,
-            responseCode: respMw.status,
-            firewallRuleName: policyName,
-            firewallRuleType: "middleware",
-            generation: ir.generation,
-            policyHash: ir.policyHash,
+      if (declaredLen !== null && declaredLen > this.maxInspectResponseBytes && allFailOpen) {
+        // Declared Content-Length exceeds inspection cap and all matching middlewares are fail_open:
+        // pass the streaming response through untouched without buffering.
+      } else {
+        const respRead = await readBoundedBodyBytes(finalResponse, this.maxInspectResponseBytes);
+        if (!respRead.ok) {
+          const msg = `Response from ${hostname}${normalizedPath} (${respRead.byteLength} bytes) exceeds middleware inspection limit (${this.maxInspectResponseBytes} bytes)`;
+          emit(
+            createHttpActivityEvent({
+              context: this.deviceContext,
+              severityId: 3,
+              statusId: 2,
+              actionId: 2,
+              dispositionId: 2,
+              message: msg,
+              statusDetail: "middleware_response_too_large",
+              method,
+              scheme,
+              hostname,
+              port,
+              path: normalizedPath,
+              resolvedSlots: credRes.resolvedPathSlots,
+              responseCode: 502,
+              firewallRuleName: policyName,
+              firewallRuleType: "middleware",
+              generation: ir.generation,
+              policyHash: ir.policyHash,
+              matchedPolicies,
+              httpEventKind: "middleware_invocation",
+              correlationUid: correlationId,
+              traceUid: traceId,
+              requestSequence: nextSeq(),
+            }),
+          );
+          return {
+            response: jsonErrorResponse(502, "middleware_response_too_large", msg),
+            allowed: false,
+            policyName,
             matchedPolicies,
-            httpEventKind: "middleware_invocation",
-            correlationUid: correlationId,
-            traceUid: traceId,
-            requestSequence: nextSeq(),
-          }),
-        );
-        return {
-          response: jsonErrorResponse(
-            respMw.status,
-            "middleware_blocked",
-            respMw.reason ?? "Response blocked by network middleware",
-          ),
-          allowed: false,
-          policyName,
-          matchedPolicies,
-          events,
-          correlationId,
-        };
-      }
+            events,
+            correlationId,
+          };
+        }
 
-      const outRespHeaders = new Headers(respMw.headers);
-      if (respMw.modified) {
-        outRespHeaders.delete("content-length");
+        const respBodyText = textDecoder.decode(respRead.bytes);
+        const respMw = runMiddlewares(matchingMiddlewares, hostname, "response", {
+          headers: finalResponse.headers,
+          bodyText: respBodyText,
+        });
+
+        if (respMw.blocked) {
+          emit(
+            createHttpActivityEvent({
+              context: this.deviceContext,
+              severityId: 3,
+              statusId: 2,
+              actionId: 2,
+              dispositionId: 2,
+              message: `Response from ${hostname}${normalizedPath} blocked by middleware: ${respMw.reason ?? "middleware_blocked"}`,
+              statusDetail: respMw.reason ?? "middleware_blocked",
+              method,
+              scheme,
+              hostname,
+              port,
+              path: normalizedPath,
+              resolvedSlots: credRes.resolvedPathSlots,
+              responseCode: respMw.status,
+              firewallRuleName: policyName,
+              firewallRuleType: "middleware",
+              generation: ir.generation,
+              policyHash: ir.policyHash,
+              matchedPolicies,
+              httpEventKind: "middleware_invocation",
+              correlationUid: correlationId,
+              traceUid: traceId,
+              requestSequence: nextSeq(),
+            }),
+          );
+          return {
+            response: jsonErrorResponse(
+              respMw.status,
+              "middleware_blocked",
+              respMw.reason ?? "Response blocked by network middleware",
+            ),
+            allowed: false,
+            policyName,
+            matchedPolicies,
+            events,
+            correlationId,
+          };
+        }
+
+        const outRespHeaders = new Headers(respMw.headers);
+        if (respMw.modified) {
+          outRespHeaders.delete("content-length");
+        }
+        finalResponse = new Response(respMw.bodyText ?? respBodyText, {
+          status: finalResponse.status,
+          statusText: finalResponse.statusText,
+          headers: outRespHeaders,
+        });
       }
-      finalResponse = new Response(respMw.bodyText ?? respBodyText, {
-        status: finalResponse.status,
-        statusText: finalResponse.statusText,
-        headers: outRespHeaders,
-      });
     }
 
     // 15. Emit OCSF 4002 decision event (redacted path, zero secrets/query strings)

@@ -152,6 +152,7 @@ export class SandboxDO extends DurableObject<Env> {
     this.controller = new OpenShellSandboxController({
       ctx,
       ir: INITIAL_POLICY_IR,
+      controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN },
       yamlCompiler,
       // Optional: OpenShell external API credential profiles (e.g. GitHub, OpenAI, Anthropic)
       providerYamls: [GITHUB_PROVIDER_YAML],
@@ -280,6 +281,7 @@ export interface Env {
   SANDBOX: DurableObjectNamespace<OpenShellSandboxDO>;
   GH_TOKEN?: string;
   GITHUB_TOKEN?: string;
+  OPENSHELL_CONTROL_TOKEN?: string;
   [key: string]: unknown;
 }
 
@@ -292,18 +294,21 @@ export class OpenShellOutboundHandler extends WorkerEntrypoint<Env, OutboundCont
 
 export class OpenShellSandboxDO extends DurableObject<Env> {
   private readonly controller: OpenShellSandboxController;
+  private readonly ready: Promise<void>;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.controller = new OpenShellSandboxController({
       ctx,
       ir: POLICY_IR,
+      controlAuth: { bearerToken: env.OPENSHELL_CONTROL_TOKEN },
       createOutboundBinding: (props) => this.ctx.exports.OpenShellOutboundHandler({ props }),
     });
-    void this.controller.onDurableObjectWake();
+    this.ready = this.controller.onDurableObjectWake();
   }
 
   override async fetch(request: Request): Promise<Response> {
+    await this.ready;
     return this.controller.handleControlRequest(request);
   }
 }
@@ -362,7 +367,8 @@ export default {
   "secrets": {
     "required": [
       "GH_TOKEN",
-      "GITHUB_TOKEN"
+      "GITHUB_TOKEN",
+      "OPENSHELL_CONTROL_TOKEN"
     ]
   },
   "upload_source_maps": true
