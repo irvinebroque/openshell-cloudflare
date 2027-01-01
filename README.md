@@ -13,12 +13,9 @@
 
 [NVIDIA OpenShell](https://github.com/ai-openshell/openshell) provides declarative, formally verifiable security policies (`policy.yaml`, provider profiles, `openshell-prover`, and OCSF v1.8.0 audit telemetry) for autonomous AI agents.
 
-When running those agents on **Cloudflare Containers** (`durable_object` scheduling), every container already runs inside a dedicated **Firecracker microVM** paired with an out-of-VM **SQLite Durable Object** and programmable **Outbound Interception** (`interceptOutboundHttp` / `interceptOutboundHttps`). Running OpenShell's default Linux broker (`openshell-sandbox`) *inside* a Cloudflare Container hits an architectural mismatch ([cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)):
+OpenShell's default Linux runtime (`openshell-sandbox`) is designed to work portably on shared-kernel hosts (Docker, Podman, Kubernetes), where it uses **Landlock ABI v3+** (`prepare_capability_free_baseline`) to isolate its in-guest `/.openshell` control directory from a same-UID agent.
 
-- OpenShell's mandatory **Landlock ABI v3+** check (`prepare_capability_free_baseline`) exists specifically to hide its own `/.openshell` directory (TLS key & bootstrap state) from a same-UID agent sharing the same container.
-- On Cloudflare Containers, the control plane, DNS resolver, L7 proxy, and credential store all live **outside the Firecracker microVM**—eliminating the in-guest same-UID broker threat model completely.
-
-Instead of nesting Docker and an in-guest broker inside Firecracker, **`openshell-cloudflare`** treats **OpenShell's YAML policy schema as the portable contract** and compiles + enforces it natively on Cloudflare's own stronger boundary:
+On **Cloudflare Containers** (`durable_object` scheduling), each container already runs inside a dedicated **Firecracker microVM** while the control plane, DNS stack, L7 proxy, and credential store live **outside the VM** in Workers and SQLite Durable Objects ([cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)). Because those enforcement surfaces already sit at the platform boundary, **`openshell-cloudflare`** treats **OpenShell's YAML policy schema as the portable contract** and compiles and enforces it natively on **Cloudflare's out-of-VM boundary** (Firecracker microVMs + Durable Object outbound interception) without running an in-guest broker:
 
 - **Zero schema drift:** The Rust compiler links NVIDIA's actual upstream `openshell-policy-schema` crate directly—no hand-ported YAML parser.
 - **Configuration, not logic:** `openshell-cf compile` generates a minimal ~35-line Worker entrypoint + canonical `policy.ir.json` + auto-generated policy-specific Vitest suite, statically verified in-process by VoidZero's **`oxc_parser`** & **`oxc_codegen`**.
@@ -175,7 +172,7 @@ export class SandboxDO extends DurableObject<Env> {
 
 | OpenShell Feature | Cloudflare Containers Mechanism | Status |
 |---|---|---|
-| **Outer Sandbox Isolation** | Dedicated Firecracker microVM per Durable Object + zeroed `dm-thin` root disk | **Native (stronger)** |
+| **Outer Sandbox Isolation** | Dedicated Firecracker microVM per Durable Object + zeroed `dm-thin` root disk | **Native (Firecracker microVM)** |
 | **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | **Native** |
 | **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | **Native** |
 | **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | **Native** |
