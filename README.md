@@ -183,9 +183,9 @@ export class SandboxDO extends DurableObject<Env> {
 | **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | **Native** |
 | **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | **Native** |
 | **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | **Native** |
-| **`filesystem_policy` & `landlock`** | Dedicated microVM + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** |
-| **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** |
-| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** |
+| **`filesystem_policy` & `landlock`** | Dedicated microVM + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** — requires [Landlock ABI 3+ in the guest kernel](https://github.com/cloudflare/containers/issues/274) |
+| **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** — enforcement is per microVM |
+| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** — TCP interception [already exists behind `workerd_experimental`](https://github.com/cloudflare/workerd/blob/main/src/workerd/api/container.h#L347-L349). WebSockets require outbound upgrade forwarding. |
 
 ### Current compatibility limits
 
