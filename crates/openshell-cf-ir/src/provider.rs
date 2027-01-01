@@ -136,7 +136,7 @@ pub fn parse_provider_profile_yaml(source: &str) -> Result<ProviderProfile, Prov
         }
     }
 
-    let profile: ProviderProfile = serde_yml::from_value(value)
+    let profile: ProviderProfile = serde_yml::from_value(&value)
         .map_err(|err| ProviderParseError::Yaml(err.to_string()))?;
     Ok(profile)
 }
@@ -147,12 +147,12 @@ fn find_empty_graphql_fields_yml(ep: &serde_yml::Value) -> Option<String> {
             return false;
         };
         let has_op = ["operation_type", "operation_name"].iter().any(|k| {
-            map.get(serde_yml::Value::String((*k).to_owned()))
+            map.get(k)
                 .and_then(serde_yml::Value::as_str)
                 .is_some_and(|s| !s.is_empty())
         });
         let empty_fields = map
-            .get(serde_yml::Value::String("fields".to_owned()))
+            .get("fields")
             .and_then(serde_yml::Value::as_sequence)
             .is_some_and(Vec::is_empty);
         has_op && empty_fields

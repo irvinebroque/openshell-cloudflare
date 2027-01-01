@@ -19,7 +19,7 @@ With `durable_object` scheduling, each Cloudflare Container runs in a **dedicate
 
 - **Zero schema drift:** The Rust compiler links NVIDIA's actual upstream `openshell-policy-schema` crate directly—no hand-ported YAML parser.
 - **Configuration, not logic:** `openshell-cf compile` generates a minimal ~35-line Worker entrypoint + canonical `policy.ir.json` + auto-generated policy-specific Vitest suite, statically verified in-process by VoidZero's **`oxc_parser`** & **`oxc_codegen`**.
-- **Live YAML hot-reload inside `workerd`:** An optional zero-import WebAssembly build (`openshell_cf_wasm.wasm`, **338.5 KiB gzipped**, ~2 ms/compile) runs NVIDIA's upstream Rust parser directly inside Cloudflare Durable Objects for `POST /_openshell/policy` (`Content-Type: text/yaml`).
+- **Live YAML hot-reload inside `workerd`:** An optional zero-import WebAssembly build (`openshell_cf_wasm.wasm`, **300.9 KiB gzipped**, ~2 ms/compile) runs NVIDIA's upstream Rust parser directly inside Cloudflare Durable Objects for `POST /_openshell/policy` (`Content-Type: text/yaml`).
 - **Keep your existing workflow:** Keep your `policy.yaml`, `providers/*.yaml`, `openshell-prover` CI checks, and OCSF v1.8.0 SIEM pipelines untouched.
 
 ---
@@ -163,7 +163,7 @@ export class SandboxDO extends DurableObject<Env> {
 ```
 
 - **Zero Wasm imports:** Instantiates synchronously in `workerd` via `new WebAssembly.Instance(wasmModule, {})` with no `wasm-bindgen` glue.
-- **Footprint & speed:** **1.10 MiB raw / 338.5 KiB gzipped**, averaging **~1.8–2.2 ms per YAML compile**.
+- **Footprint & speed:** **1.03 MiB raw / 300.9 KiB gzipped**, averaging **~1.8–2.2 ms per YAML compile**.
 - **Immutability enforced live:** Network-only YAML changes bump `generation`, persist to DO SQLite storage, re-register outbound intercepts, and emit OCSF `5019` (`enabled`). Attempts to alter `filesystem_policy`, `landlock`, or `process` fail closed with HTTP `409` and emit OCSF `5019` (`retained_last_valid`).
 
 ---
@@ -231,7 +231,7 @@ openshell-cloudflare/
 ├── crates/
 │   ├── openshell-cf-ir/           # Upstream openshell-policy-schema -> validator -> compat -> PolicyIR
 │   ├── openshell-cf-cli/          # Single-binary `openshell-cf` CLI + in-process Oxc verifier + project generator
-│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (338.5 KiB gzipped) for live YAML in workerd
+│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (300.9 KiB gzipped) for live YAML in workerd
 ├── packages/
 │   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS, 37.75 kB gzipped)
 │       ├── src/
