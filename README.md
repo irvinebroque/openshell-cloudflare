@@ -187,6 +187,17 @@ export class SandboxDO extends DurableObject<Env> {
 | **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** |
 | **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** |
 
+### What's Needed from Cloudflare Containers to Close Remaining Gaps
+
+Everything at the **HTTP/HTTPS L7 layer outside the VM** works natively today. Closing the remaining `Unsupported` and `Degraded` rows in a platform-native way requires three concrete Cloudflare Containers / `workerd` capabilities (ranked by real-world customer impact):
+
+| Priority | Cloudflare Platform Capability Needed | What It Unlocks | Why It Matters |
+|---|---|---|---|
+| **P1 (Critical)** | **Promote `interceptOutboundTcp()` to GA** *(with exact-hostname synthetic DNS mapping)* | **`protocol: tcp`** (Postgres, Redis, SSH bastions, raw gRPC via `cloudflare:sockets` or Workers VPC) **and `tls: skip`** (SNI-peek TLS passthrough for cert-pinned binaries) | `interceptOutboundTcp(addr, binding)` already exists behind `workerd_experimental` (`container.h` / `setEgressTcp` in `container.capnp`), currently limited to `<ip\|cidr>[:port]`. Promoting it to GA—and mapping registered exact hostnames to synthetic `198.18.0.0/15` placeholder IPs when `enableInternet: false`—is the **single highest-leverage unlock** so SRE and data agents can reach raw TCP services without turning off default-deny egress. |
+| **P2 (High for Realtime)** | **Pass `101 Switching Protocols` WebSocket upgrades through `interceptOutboundHttp(s)`** | **`protocol: websocket`** (`WEBSOCKET_TEXT`, GraphQL-over-WS, and `websocket_credential_rewrite` using standard Workers `WebSocketPair`) | Inbound container traffic (`getTcpPort().fetch()`) already preserves `101` WebSocket upgrades. Symmetric `101` passthrough on outbound intercepts lets our existing `WorkerEntrypoint` inspect client-to-server text frames and close violations with RFC 6455 code `1008` natively—unblocking realtime `wss://` agent APIs and WebSocket MCP transports. |
+| **P3 (Polish / Evals)** | **Enable `CONFIG_SECURITY_LANDLOCK=y` in the Firecracker guest kernel** *(plus optional read-only `virtio-blk` rootfs / capability-dropped `exec()`)* | Full kernel-enforced **`filesystem_policy`** parity (`landlock.compatibility: hard_requirement`, [cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)) | Because each container is already a disposable single-tenant Firecracker microVM with zero secrets on disk, this is not a cross-tenant isolation blocker. Its main value is **intra-sandbox tamper protection** (e.g. preventing a coding agent from editing its own test suite or eval harness inside the same VM) and strict compliance parity. |
+| **Non-Goal** | *No platform change needed for `binaries:`* | — | Cloudflare intercepts egress at the VM boundary rather than per Linux PID (`/proc/<pid>/exe`). On Cloudflare Containers, isolating untrusted tools into separate fast-booting Durable Object microVMs—or exposing sensitive tools behind narrow virtual Worker endpoints (`http://tool.internal/`)—is a cleaner native pattern than per-binary rules inside a shared shell. |
+
 ---
 
 ## Verification & Security Guarantees
