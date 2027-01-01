@@ -2,11 +2,6 @@
 
 **Bring your NVIDIA OpenShell `policy.yaml` and provider profiles to Cloudflare Containers — with zero schema drift, zero Docker-in-Container, and out-of-VM enforcement.**
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
-[![Rust Edition 2024](https://img.shields.io/badge/Rust-2024_Edition-orange.svg)](./Cargo.toml)
-[![Cloudflare workerd](https://img.shields.io/badge/Runtime-Cloudflare_workerd-F38020.svg)](./packages/runtime)
-[![OCSF v1.8.0](https://img.shields.io/badge/Audit-OCSF_v1.8.0-2E8B57.svg)](./conformance/ocsf-v1.8.0)
-
 ---
 
 ## What This Is & Why It Exists
