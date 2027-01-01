@@ -29,6 +29,11 @@ import {
   type OcsfDeviceContext,
   type OcsfEvent,
 } from "./ocsf.js";
+import type { WasmCompilePolicyInput, WasmCompilePolicyResult } from "./wasm.js";
+
+export interface YamlPolicyCompiler {
+  compilePolicyYaml(input: WasmCompilePolicyInput): WasmCompilePolicyResult;
+}
 
 export const MAX_CLOUDFLARE_INTERCEPT_ENTRIES = 128;
 const POLICY_STORAGE_KEY = "openshell:policy_ir";
@@ -373,6 +378,10 @@ export interface OpenShellSandboxControllerOptions {
   sandboxName?: string;
   hostname?: string;
   createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  /** Optional Wasm YAML compiler (`OpenShellWasmCompiler`) enabling raw `text/yaml` hot-reloads on `POST /_openshell/policy`. */
+  yamlCompiler?: YamlPolicyCompiler;
+  /** Optional provider profile YAMLs composed during live Wasm YAML hot-reloads. */
+  providerYamls?: string[];
   onEvent?: (event: OcsfEvent) => void;
   maxLogEvents?: number;
   allowVmScopedBinaries?: boolean;
@@ -406,7 +415,7 @@ function interceptKey(kind: "http" | "all-http" | "https", target?: string): str
  * - `onDurableObjectWake()` restoring `setInactivityTimeout()` & persisted `PolicyIR`
  * - `exec()` auto-injecting `trustEnv` + `placeholderEnv`
  * - `hotReloadPolicy()` verifying `immutableStartup` + emitting OCSF `5019`
- * - `/_openshell/{status,policy,logs,exec,snapshot}` control routes
+ * - `/_openshell/{status,policy,logs,exec,snapshot}` control routes (JSON IR or Wasm YAML)
  */
 export class OpenShellSandboxController {
   private readonly ctx: DurableObjectStateLike;
@@ -414,6 +423,8 @@ export class OpenShellSandboxController {
   private readonly sandboxName: string;
   private readonly deviceContext: OcsfDeviceContext;
   private readonly createOutboundBinding: (props: OutboundControllerProps) => FetcherLike;
+  private readonly yamlCompiler?: YamlPolicyCompiler;
+  private readonly providerYamls: string[];
   private readonly onEvent?: (event: OcsfEvent) => void;
   private readonly maxLogEvents: number;
   private readonly allowVmScopedBinaries: boolean;
@@ -434,6 +445,8 @@ export class OpenShellSandboxController {
       hostname: options.hostname,
     };
     this.createOutboundBinding = options.createOutboundBinding;
+    this.yamlCompiler = options.yamlCompiler;
+    this.providerYamls = options.providerYamls ?? [];
     this.onEvent = options.onEvent;
     this.maxLogEvents = options.maxLogEvents ?? DEFAULT_MAX_LOG_EVENTS;
     this.allowVmScopedBinaries = options.allowVmScopedBinaries ?? true;
@@ -735,20 +748,75 @@ export class OpenShellSandboxController {
     }
 
     if (path === "/_openshell/policy" && method === "POST") {
-      let body: unknown;
-      try {
-        body = await request.json();
-      } catch {
-        return Response.json(
-          { error: "invalid_json", message: "Request body must be valid JSON" },
-          { status: 400 },
-        );
+      const contentType = (request.headers.get("content-type") ?? "").toLowerCase();
+      let candidate: unknown;
+
+      if (contentType.includes("yaml") || contentType.startsWith("text/plain")) {
+        if (!this.yamlCompiler) {
+          return Response.json(
+            {
+              error: "yaml_compiler_unavailable",
+              message:
+                "Raw YAML hot-reload requires configuring yamlCompiler (OpenShellWasmCompiler) on OpenShellSandboxController",
+            },
+            { status: 415 },
+          );
+        }
+        const yamlText = await request.text();
+        const compiled = this.yamlCompiler.compilePolicyYaml({
+          policyYaml: yamlText,
+          providerYamls: this.providerYamls,
+          options: {
+            mode: this.activeIr.mode,
+            allowVmScopedBinaries: this.allowVmScopedBinaries,
+            appName: this.activeIr.appName,
+            image: this.activeIr.container.image,
+            workdir: this.activeIr.container.workdir,
+            compatibilityDate: this.activeIr.compatibilityDate,
+            inactivityTimeoutMs: this.activeIr.container.inactivityTimeoutMs,
+            useFederatedCredentials: this.activeIr.federatedCredentials.length > 0,
+            generation: this.activeIr.generation + 1,
+          },
+        });
+        if (!compiled.ok) {
+          return Response.json(
+            {
+              ok: false,
+              error: "yaml_compile_failed",
+              message: compiled.error,
+              violations: compiled.violations,
+            },
+            { status: 400 },
+          );
+        }
+        if (!compiled.ir.compatibility.compatible) {
+          return Response.json(
+            {
+              ok: false,
+              error: "policy_incompatible",
+              compatibility: compiled.ir.compatibility,
+            },
+            { status: 422 },
+          );
+        }
+        candidate = compiled.ir;
+      } else {
+        let body: unknown;
+        try {
+          body = await request.json();
+        } catch {
+          return Response.json(
+            { error: "invalid_json", message: "Request body must be valid JSON" },
+            { status: 400 },
+          );
+        }
+
+        candidate =
+          body !== null && typeof body === "object" && "ir" in body
+            ? (body as { ir: unknown }).ir
+            : body;
       }
 
-      const candidate =
-        body !== null && typeof body === "object" && "ir" in body
-          ? (body as { ir: unknown }).ir
-          : body;
       try {
         assertValidPolicyIR(candidate);
       } catch (err) {

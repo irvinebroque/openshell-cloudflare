@@ -631,6 +631,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "openshell-cf-wasm"
+version = "0.1.0"
+dependencies = [
+ "openshell-cf-ir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "openshell-policy-schema"
 version = "0.0.0"
 source = "git+https://github.com/ai-openshell/openshell.git?rev=66bc6f56e4aaa73902925c3eb07178f7d7c55566#66bc6f56e4aaa73902925c3eb07178f7d7c55566"

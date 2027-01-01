@@ -1,0 +1,111 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-cli:
+    name: Build openshell-cf (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+          - target: aarch64-apple-darwin
+            os: macos-15
+            archive: tar.gz
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }} -p openshell-cf-cli
+
+      - name: Package binary & checksum
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          NAME="openshell-cf-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          cp "target/${{ matrix.target }}/release/openshell-cf" "release-artifacts/openshell-cf"
+          tar -czf "release-artifacts/${NAME}.tar.gz" -C release-artifacts openshell-cf
+          rm release-artifacts/openshell-cf
+          (cd release-artifacts && sha256sum "${NAME}.tar.gz" > "${NAME}.tar.gz.sha256")
+
+      - name: Upload CLI artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: release-artifacts/*
+
+  build-wasm-and-npm:
+    name: Build Wasm & @openshell/cloudflare-runtime tarball
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - name: Setup Rust stable + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build Wasm + Runtime
+        run: npm run build:wasm && npm run build:runtime
+
+      - name: Pack npm tarball & checksum
+        run: |
+          mkdir -p release-artifacts
+          npm pack --workspace=packages/runtime --pack-destination=release-artifacts
+          cp target/wasm32-unknown-unknown/wasm-release/openshell_cf_wasm.wasm release-artifacts/
+          (cd release-artifacts && sha256sum * > checksums-runtime.sha256)
+
+      - name: Upload runtime & Wasm artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-and-wasm
+          path: release-artifacts/*
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-cli, build-wasm-and-npm]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-release
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: dist-release/*

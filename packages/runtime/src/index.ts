@@ -14,3 +14,4 @@ export * from "./credentials.js";
 export * from "./ocsf.js";
 export * from "./engine.js";
 export * from "./cloudflare.js";
+export * from "./wasm.js";

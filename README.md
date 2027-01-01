@@ -92,12 +92,14 @@ Generated artifacts (all `.ts` files statically verified by `oxc_parser` + `oxc_
 
 ```text
 openshell-cloudflare/
-├── Cargo.toml                     # Rust workspace (Edition 2024, forbid(unsafe_code), upstream openshell-policy-schema + Oxc)
+├── .github/workflows/             # CI (Rust + Wasm + VoidZero + workerd) & cross-platform Release workflows
+├── Cargo.toml                     # Rust workspace (Edition 2024, upstream openshell-policy-schema + Oxc + wasm-release)
 ├── spec/
 │   └── policy-ir.schema.json      # Canonical Draft 2020-12 JSON Schema contract (Rust -> TS)
 ├── crates/
 │   ├── openshell-cf-ir/           # Upstream openshell-policy-schema -> validator -> compat -> PolicyIR
-│   └── openshell-cf-cli/          # Single-binary `openshell-cf` + in-process oxc_parser/oxc_codegen verifier
+│   ├── openshell-cf-cli/          # Single-binary `openshell-cf` + in-process oxc_parser/oxc_codegen verifier
+│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (~338 KiB gzipped) for live YAML in workerd
 ├── packages/
 │   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS)
 │       ├── src/
@@ -108,39 +110,38 @@ openshell-cloudflare/
 │       │   ├── middleware.ts      # Built-in openshell/regex & content-guard stage
 │       │   ├── ocsf.ts            # Official OCSF v1.8.0 emitter + linear-time scrubber
 │       │   ├── engine.ts          # Pure `(PolicyIR, Request) -> Decision` engine
-│       │   └── cloudflare.ts      # Thin DurableObject & WorkerEntrypoint adapter
-│       └── tests/                 # Rust->TS IR, official OCSF schemas, 45 upstream conformance, fast-check properties, DO lifecycle
+│       │   ├── cloudflare.ts      # Thin DurableObject & WorkerEntrypoint adapter (JSON IR & Wasm YAML hot-reload)
+│       │   └── wasm.ts            # Zero-dependency WebAssembly bridge (`OpenShellWasmCompiler`)
+│       ├── tests/                 # Rust->TS IR, Wasm parity, generated-project E2E, OCSF schemas, 45 conformance, fast-check, DO
+│       └── workerd-smoke/         # Live Cloudflare workerd integration smoke test (SQLite DO + WebCrypto SigV4 + Wasm YAML)
 ├── conformance/
 │   ├── ocsf-v1.8.0/               # Official NVIDIA OCSF v1.8.0 JSON Schemas (4001, 4002, 2004, 5019)
 │   └── scenarios.json             # 45 traceable upstream ai-openshell/openshell conformance scenarios
 ├── examples/                      # Verbatim NVIDIA OpenShell examples + SRE agent + provider profiles
 ├── oxlint.json / .oxfmtrc.json    # VoidZero Oxlint & Oxfmt configs
 ├── tsdown.config.ts               # VoidZero Rolldown + Oxc bundler config
-└── vitest.config.ts               # Vitest 4 test config
+├── vitest.config.ts               # Vitest 4 Node/conformance/property test config
+└── vitest.workerd.config.ts       # @cloudflare/vitest-plugin real workerd integration config
 ```
 
 ---
 
 ## Verification Pipeline
 
-Run the entire Rust + VoidZero + Conformance + Property verification suite in one command:
+Run the entire Rust + Wasm + VoidZero + Conformance + Property + `workerd` verification suite:
 
 ```bash
-npm run verify
+npm run verify && npm run test:workerd && cargo clippy --workspace --all-targets -- -D warnings
 # Runs:
-#   1. oxfmt --check   (Rust-powered formatting check)
-#   2. oxlint          (Rust-powered linting, 0 warnings)
-#   3. tsc --noEmit    (strict TypeScript check for src + tests)
-#   4. tsdown          (Rolldown + Oxc ESM + .d.ts build)
-#   5. cargo build     (Rust release build)
-#   6. cargo test      (Rust unit + compiler + Oxc codegen tests)
-#   7. vitest run      (Rust->TS IR, official OCSF v1.8.0 schemas, 45 upstream conformance, fast-check properties, DO lifecycle)
-```
-
-Plus strict Rust lints:
-
-```bash
-cargo clippy --workspace --all-targets -- -D warnings
+#   1. oxfmt --check    (Rust-powered formatting check)
+#   2. oxlint           (Rust-powered linting, 0 warnings)
+#   3. tsc --noEmit     (strict TypeScript check for src + tests)
+#   4. tsdown           (Rolldown + Oxc ESM + .d.ts build)
+#   5. cargo build      (Rust release CLI + wasm32-unknown-unknown Wasm module)
+#   6. cargo test       (17 Rust tests across ir, cli, wasm)
+#   7. vitest run       (70 tests: Rust->TS IR, Wasm parity, generated-project E2E, OCSF schemas, 45 conformance, fast-check, DO)
+#   8. test:workerd     (4 real Cloudflare workerd tests: SQLite DO + WebCrypto SigV4 + live Wasm YAML hot-reload + DO eviction)
+#   9. cargo clippy     (0 warnings across all + pedantic)
 ```
 
 ## License

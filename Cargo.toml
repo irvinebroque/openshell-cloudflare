@@ -5,6 +5,7 @@ resolver = "3"
 members = [
   "crates/openshell-cf-ir",
   "crates/openshell-cf-cli",
+  "crates/openshell-cf-wasm",
 ]
 
 [workspace.package]
@@ -43,3 +44,11 @@ missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 too_many_lines = "allow"
 struct_excessive_bools = "allow"
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

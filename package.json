@@ -10,13 +10,15 @@
   "scripts": {
     "build:runtime": "tsdown",
     "build:rust": "cargo build --release",
-    "build": "npm run build:runtime && npm run build:rust",
+    "build:wasm": "cargo build --target wasm32-unknown-unknown --profile wasm-release -p openshell-cf-wasm",
+    "build": "npm run build:runtime && npm run build:rust && npm run build:wasm",
     "lint": "oxlint --config oxlint.json packages/runtime/src packages/runtime/tests",
     "fmt": "oxfmt --config .oxfmtrc.json packages/runtime/src packages/runtime/tests",
     "fmt:check": "oxfmt --check --config .oxfmtrc.json packages/runtime/src packages/runtime/tests",
     "typecheck": "tsc --noEmit -p packages/runtime/tsconfig.json && tsc --noEmit -p packages/runtime/tsconfig.test.json",
     "check": "npm run fmt:check && npm run lint && npm run typecheck",
     "test:ts": "vitest run",
+    "test:workerd": "vitest run --config vitest.workerd.config.ts",
     "test:rust": "cargo test --workspace",
     "test": "npm run test:rust && npm run test:ts",
     "verify": "npm run check && npm run build && npm run test"
@@ -25,6 +27,7 @@
     "node": ">=22.0.0"
   },
   "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.13.2",
     "@types/node": "^22.10.0",
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
@@ -33,6 +36,7 @@
     "oxlint": "^1.100.0",
     "tsdown": "^0.23.0",
     "typescript": "^5.7.2",
-    "vitest": "^4.0.0"
+    "vitest": "^4.0.0",
+    "wrangler": "^4.177.0"
   }
 }
