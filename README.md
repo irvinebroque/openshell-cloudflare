@@ -1,53 +1,90 @@
 # `openshell-cloudflare`
 
-> **Compile and enforce NVIDIA OpenShell policies natively on Cloudflare Containers — zero schema drift (powered directly by upstream `openshell-policy-schema` in Rust), Oxc-verified minimal TypeScript codegen, zero-dependency `workerd` runtime, and official OCSF v1.8.0 schema conformance.**
+**Bring your NVIDIA OpenShell `policy.yaml` and provider profiles to Cloudflare Containers — with zero schema drift, zero Docker-in-Container, and out-of-VM enforcement.**
 
-[![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](./LICENSE)
+[![Rust Edition 2024](https://img.shields.io/badge/Rust-2024_Edition-orange.svg)](./Cargo.toml)
+[![Cloudflare workerd](https://img.shields.io/badge/Runtime-Cloudflare_workerd-F38020.svg)](./packages/runtime)
+[![OCSF v1.8.0](https://img.shields.io/badge/Audit-OCSF_v1.8.0-2E8B57.svg)](./conformance/ocsf-v1.8.0)
 
 ---
 
-## Architecture at a Glance
+## What This Is & Why It Exists
+
+[NVIDIA OpenShell](https://github.com/ai-openshell/openshell) provides declarative, formally verifiable security policies (`policy.yaml`, provider profiles, `openshell-prover`, and OCSF v1.8.0 audit telemetry) for autonomous AI agents.
+
+When running those agents on **Cloudflare Containers** (`durable_object` scheduling), every container already runs inside a dedicated **Firecracker microVM** paired with an out-of-VM **SQLite Durable Object** and programmable **Outbound Interception** (`interceptOutboundHttp` / `interceptOutboundHttps`). Running OpenShell's default Linux broker (`openshell-sandbox`) *inside* a Cloudflare Container hits an architectural mismatch ([cloudflare/containers#274](https://github.com/cloudflare/containers/issues/274)):
+
+- OpenShell's mandatory **Landlock ABI v3+** check (`prepare_capability_free_baseline`) exists specifically to hide its own `/.openshell` directory (TLS key & bootstrap state) from a same-UID agent sharing the same container.
+- On Cloudflare Containers, the control plane, DNS resolver, L7 proxy, and credential store all live **outside the Firecracker microVM**—eliminating the in-guest same-UID broker threat model completely.
+
+Instead of nesting Docker and an in-guest broker inside Firecracker, **`openshell-cloudflare`** treats **OpenShell's YAML policy schema as the portable contract** and compiles + enforces it natively on Cloudflare's own stronger boundary:
+
+- **Zero schema drift:** The Rust compiler links NVIDIA's actual upstream `openshell-policy-schema` crate directly—no hand-ported YAML parser.
+- **Configuration, not logic:** `openshell-cf compile` generates a minimal ~35-line Worker entrypoint + canonical `policy.ir.json` + auto-generated policy-specific Vitest suite, statically verified in-process by VoidZero's **`oxc_parser`** & **`oxc_codegen`**.
+- **Live YAML hot-reload inside `workerd`:** An optional zero-import WebAssembly build (`openshell_cf_wasm.wasm`, **338.5 KiB gzipped**, ~2 ms/compile) runs NVIDIA's upstream Rust parser directly inside Cloudflare Durable Objects for `POST /_openshell/policy` (`Content-Type: text/yaml`).
+- **Keep your existing workflow:** Keep your `policy.yaml`, `providers/*.yaml`, `openshell-prover` CI checks, and OCSF v1.8.0 SIEM pipelines untouched.
+
+---
+
+## Architecture
 
 ```text
-policy.yaml + providers/*.yaml
-        │
-        ▼  Rust `openshell-cf` CLI (links upstream `openshell-policy-schema` + VoidZero `oxc_parser`/`oxc_codegen`)
-spec/policy-ir.schema.json  ──▶  policy.ir.json (canonical, validated, defaults-resolved IR)
-                                  + minimal ~35-LOC src/index.ts (Oxc AST-verified)
-                                  + auto-generated tests/policy.test.ts (Vitest)
-                                  + wrangler.jsonc / cloudflare.config.ts / container/openshell-bootstrap.sh
-        │
-        ▼  Cloudflare Edge (Workers + SQLite Durable Object — OUTSIDE the Firecracker microVM)
-@openshell/cloudflare-runtime (zero-dependency, linear-time Web-Standard TS)
-  ├── SNI vs Host authority guard + SSRF & control-plane port gates
-  ├── Pre-policy CVE-2026-65092 path normalization
-  ├── Per-protocol L7 evaluators: rest, graphql, mcp (2025-03-26..2026-07-28), json-rpc, sql
-  ├── Built-in openshell/regex & content-guard middlewares
-  ├── Linear-time credential broker + BodyPlaceholderGuard + WebCrypto AWS SigV4 / Federated OIDC
-  ├── `redirect: "manual"` upstream fetch
-  └── OCSF v1.8.0 emitter (validated against all 5 official upstream JSON Schemas)
+  policy.yaml + providers/*.yaml
+                │
+                ▼  Rust `openshell-cf` CLI (upstream `openshell-policy-schema` + VoidZero Oxc)
+  spec/policy-ir.schema.json  ──▶  policy.ir.json (validated, defaults-resolved canonical IR)
+                                   + minimal ~35-LOC src/index.ts (Oxc AST-verified)
+                                   + auto-generated tests/policy.test.ts (Vitest)
+                                   + wrangler.jsonc / cloudflare.config.ts / openshell-bootstrap.sh
+                │
+                ▼  Cloudflare Edge (Workers Runtime — OUTSIDE the Firecracker VM)
+  ┌──────────────────────────────────────────┐    ┌──────────────────────────────────────────┐
+  │ OpenShellSandboxDO (SQLite DO)           │───▶│ OpenShellOutboundHandler (Worker)        │
+  │ - First-match intercepts (<=128 entries) │    │ - SNI vs Host authority guard (2004)     │
+  │ - enableInternet: false + synthetic DNS  │    │ - SSRF & control-plane port gates        │
+  │ - exec() TRUST_ENV + placeholder inject  │    │ - Pre-policy path norm (CVE-2026-65092)  │
+  │ - DO-wake inactivity timeout restore     │    │ - L7: REST, GraphQL, MCP, JSON-RPC, SQL  │
+  │ - Live hot-reload (JSON IR or Wasm YAML) │    │ - Built-in regex/content-guard stage     │
+  │ - /_openshell/* control plane & logs     │    │ - Linear-time credential broker + SigV4  │
+  └─────────────────────┬────────────────────┘    │ - Federated OIDC + redirect: "manual"    │
+                        │ ctx.container           │ - Official OCSF v1.8.0 audit telemetry   │
+                        ▼                         └────────────────────▲─────────────────────┘
+  ┌────────────────────────────────────────────────────────────────────┴─────────────────────┐
+  │ Firecracker MicroVM (disposable, zero real secrets, no public DNS / raw internet)        │
+  │ - Ephemeral CA at /etc/cloudflare/certs/cloudflare-containers-ca.crt                     │
+  │ - Opaque placeholders only (`openshell:resolve:env:*`)                                   │
+  │ - Snapshot-safe CA refresh + opportunistic Landlock probe + `setpriv` cap drop           │
+  └──────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Why This Design Is Minimal, Fast, and Verifiably Correct
+### Design Principles
 
-1. **Zero Schema Drift with NVIDIA Upstream:** The Rust compiler (`crates/openshell-cf-ir`) imports NVIDIA's actual [`openshell-policy-schema`](https://github.com/ai-openshell/openshell) crate directly via Cargo—no hand-ported YAML parser to drift out of sync.
-2. **Make Illegal States Unrepresentable (`PolicyIR`):** `policy.yaml` compiles to a strict JSON Schema contract ([`spec/policy-ir.schema.json`](./spec/policy-ir.schema.json)) where defaults are resolved, paths normalized, ports expanded, and strict-mode unsupported features (`protocol: tcp`, `tls: skip`) cannot even be represented.
-3. **Generate Configuration, Not Logic:** `openshell-cf compile` emits only ~35 lines of declarative TypeScript importing `@openshell/cloudflare-runtime` + `policy.ir.json`, statically verified in-process by VoidZero's **`oxc_parser`** & **`oxc_codegen`** (plus optional **`oxfmt`** formatting) and paired with an auto-generated policy-specific **Vitest** test suite (`tests/policy.test.ts`).
-4. **Zero-Dependency, Linear-Time (`O(N)`) Workers Runtime:** `@openshell/cloudflare-runtime` has zero npm dependencies, zero `node:*` imports, and iterative 2-row DP glob matching + `indexOf`-based credential scanning so adversarial 256 KiB payloads cannot trigger ReDoS.
-5. **Verified Against Upstream Truth:** Tested against NVIDIA's official **OCSF v1.8.0 JSON Schemas** ([`conformance/ocsf-v1.8.0/`](./conformance/ocsf-v1.8.0)), **45 traceable upstream policy-conformance scenarios** ([`conformance/scenarios.json`](./conformance/scenarios.json)), and **`fast-check`** security property tests (path traversal, zero secret leakage, ReDoS budget, SigV4 invariants).
+1. **Strict One-Way DAG:** `YAML` → `openshell-cf-ir` (upstream Rust) → `PolicyIR` (`spec/policy-ir.schema.json`) → `@openshell/cloudflare-runtime` (pure Web-Standard TS) → thin Durable Object adapter.
+2. **Make Illegal States Unrepresentable:** Unsupported strict-mode features (`protocol: tcp`, `tls: skip`, `websocket`) cannot be represented in `PolicyIR.endpoints`, and `assertValidPolicyIR()` guards every runtime boundary.
+3. **Never Fake Security:** Strict mode (the default) fails closed on features Cloudflare Containers cannot enforce natively (`protocol: tcp`, `tls: skip`, `landlock: hard_requirement`, or un-opted-in `binaries:` rules). Every compatibility finding is reported explicitly as `[NATIVE]`, `[DEGRADED]`, or `[UNSUPPORTED]`.
+4. **Zero-Dependency, Linear-Time (`O(N)`) Edge Runtime:** `@openshell/cloudflare-runtime` ships at **37.75 kB gzipped** with zero npm dependencies, zero `node:*` imports, iterative 2-row DP glob matching, and linear `indexOf` credential scanning to prevent ReDoS on adversarial payloads.
 
 ---
 
 ## Quick Start
 
-### 1. Build the Rust CLI & Workers Runtime
+### Prerequisites
+- **Node.js 22+**
+- **Rust 1.95+** (Edition 2024) + `rustup target add wasm32-unknown-unknown` (for Wasm builds)
+
+### 1. Install & Build
 
 ```bash
 npm install
-npm run build   # runs tsdown (Rolldown + Oxc) + cargo build --release
+npm run build
+# Builds:
+#   - packages/runtime/dist/index.js          (@openshell/cloudflare-runtime via tsdown/Rolldown)
+#   - target/release/openshell-cf             (single static Rust CLI binary)
+#   - target/wasm32-unknown-unknown/wasm-release/openshell_cf_wasm.wasm (zero-import Wasm)
 ```
 
-### 2. Inspect Any Existing OpenShell Policy
+### 2. Inspect an Existing OpenShell Policy
 
 ```bash
 ./target/release/openshell-cf inspect examples/sre-agent/policy.yaml \
@@ -55,7 +92,7 @@ npm run build   # runs tsdown (Rolldown + Oxc) + cargo build --release
   --federated-credentials
 ```
 
-Exits `0` if compatible or `2` if incompatible in `strict` mode—reporting every feature honestly as `[NATIVE]`, `[DEGRADED]`, or `[UNSUPPORTED]`, along with Cloudflare's 128-entry egress intercept budget.
+`inspect` validates your policy using NVIDIA's upstream `openshell-policy-schema`, checks Cloudflare's 128-entry egress intercept budget, maps `--cpu`/`--memory` to `durable_object` instance tiers, and prints a full compatibility report (exiting `0` if compatible or `2` if blocked in `strict` mode).
 
 ### 3. Compile to a Ready-to-Deploy Cloudflare Containers Project
 
@@ -65,16 +102,21 @@ Exits `0` if compatible or `2` if incompatible in `strict` mode—reporting ever
   --name sre-agent-sandbox \
   --cpu 1 --memory 4096 \
   --format \
-  -o ./dist-cf-sre
+  -o ./out-sre
 ```
 
-Generated artifacts (all `.ts` files statically verified by `oxc_parser` + `oxc_codegen`):
-- `policy.ir.json` — canonical `PolicyIR` v1 (validated against `spec/policy-ir.schema.json`)
-- `src/index.ts` — minimal ~35-line `DurableObject` + `WorkerEntrypoint` wiring `@openshell/cloudflare-runtime`
-- `wrangler.jsonc` & `cloudflare.config.ts` — modern `durable_object` scheduling, SQLite DO `exports`, `ssh: { enabled: false }`, `secrets.required`, optional `federated_credentials`
-- `container/Dockerfile` & `container/openshell-bootstrap.sh` — snapshot-safe ephemeral CA refresh + Landlock probe + `setpriv` capability drop
-- `tests/policy.test.ts` — auto-generated Vitest assertions for your policy's allow/deny rules, SSRF, control-plane ports, and SNI/`Host` spoofing
-- `compatibility-report.json` — full machine-readable compatibility report
+Every emitted `.ts` file is parsed and round-trip verified in-process by VoidZero's **`oxc_parser`** and **`oxc_codegen`** before hitting disk. Generated project layout:
+
+| File | Purpose |
+|---|---|
+| `policy.ir.json` | Canonical `PolicyIR` v1 (conforms to [`spec/policy-ir.schema.json`](./spec/policy-ir.schema.json)) |
+| `src/index.ts` | Minimal ~35-line `DurableObject` + `WorkerEntrypoint` delegating to `@openshell/cloudflare-runtime` |
+| `wrangler.jsonc` | Modern `durable_object` scheduling, SQLite DO `exports`, `ssh: { enabled: false }`, `secrets.required`, optional `federated_credentials` |
+| `cloudflare.config.ts` | Equivalent `cf` CLI config (`schedulingPolicy: "durable-object"`) |
+| `container/Dockerfile` | Installs `ca-certificates` + `util-linux`, saves clean OS CA bundle for snapshot hygiene, creates non-root `sandbox` user |
+| `container/openshell-bootstrap.sh` | Waits for ephemeral CA, restores clean bundle (no stale CA accumulation across snapshots), probes Landlock, drops caps via `setpriv` |
+| `tests/policy.test.ts` | Auto-generated Vitest suite testing your allow rules, deny rules, `169.254.169.254` SSRF, `:6443` control-plane port, and SNI/`Host` spoofing |
+| `compatibility-report.json` | Machine-readable compatibility audit for security reviews and CI |
 
 ### 4. Check Hot-Reload Safety & Emit Canonical IR
 
@@ -82,13 +124,93 @@ Generated artifacts (all `.ts` files statically verified by `oxc_parser` + `oxc_
 # Verify a policy update does not touch startup-immutable sections (filesystem_policy, landlock, process)
 ./target/release/openshell-cf diff current-policy.yaml updated-policy.yaml
 
-# Emit canonical PolicyIR JSON directly (for CI, custom pipelines, or live POST /_openshell/policy)
+# Emit canonical PolicyIR JSON directly (for CI or JSON hot-reload)
 ./target/release/openshell-cf emit-ir examples/sre-agent/policy.yaml -p examples/providers/aws.yaml
 ```
 
 ---
 
-## Workspace Layout
+## Live YAML Hot-Reload in `workerd` via WebAssembly
+
+By default, `POST /_openshell/policy` on `OpenShellSandboxController` accepts pre-compiled `PolicyIR` JSON. To accept **raw OpenShell `policy.yaml` directly inside a Cloudflare Durable Object**—still parsed by NVIDIA's exact upstream Rust crate—wire [`OpenShellWasmCompiler`](./packages/runtime/src/wasm.ts):
+
+```ts
+import { DurableObject } from "cloudflare:workers";
+import {
+  OpenShellSandboxController,
+  OpenShellWasmCompiler,
+} from "@openshell/cloudflare-runtime";
+import wasmModule from "./openshell_cf_wasm.wasm";
+
+const yamlCompiler = OpenShellWasmCompiler.fromModuleSync(wasmModule);
+
+export class SandboxDO extends DurableObject<Env> {
+  private readonly controller: OpenShellSandboxController;
+
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    this.controller = new OpenShellSandboxController({
+      ctx,
+      ir: INITIAL_POLICY_IR,
+      yamlCompiler,
+      providerYamls: [AWS_PROVIDER_YAML],
+      createOutboundBinding: (props) => ctx.exports.OutboundHandler({ props }),
+    });
+    ctx.blockConcurrencyWhile(() => this.controller.onDurableObjectWake());
+  }
+}
+```
+
+- **Zero Wasm imports:** Instantiates synchronously in `workerd` via `new WebAssembly.Instance(wasmModule, {})` with no `wasm-bindgen` glue.
+- **Footprint & speed:** **1.10 MiB raw / 338.5 KiB gzipped**, averaging **~1.8–2.2 ms per YAML compile**.
+- **Immutability enforced live:** Network-only YAML changes bump `generation`, persist to DO SQLite storage, re-register outbound intercepts, and emit OCSF `5019` (`enabled`). Attempts to alter `filesystem_policy`, `landlock`, or `process` fail closed with HTTP `409` and emit OCSF `5019` (`retained_last_valid`).
+
+---
+
+## OpenShell → Cloudflare Compatibility Matrix
+
+| OpenShell Feature | Cloudflare Containers Mechanism | Status |
+|---|---|---|
+| **Outer Sandbox Isolation** | Dedicated Firecracker microVM per Durable Object + zeroed `dm-thin` root disk | **Native (stronger)** |
+| **Default-Deny Egress & Anti-DNS Exfiltration** | `enableInternet: false` + synthetic local DNS (queries never reach public resolvers) | **Native** |
+| **L7 REST** (`read-only`, `read-write`, `full`, `rules`, `deny_rules`, `query`, `allow_encoded_slash`, CVE-2026-65092 normalization) | [`l7/rest.ts`](./packages/runtime/src/l7/rest.ts) in `WorkerEntrypoint` (`interceptOutboundHttps`) | **Native** |
+| **L7 GraphQL** (operation types/names/root fields, `persisted_queries` registry, `max_body_bytes`, deny-field batch block) | [`l7/graphql.ts`](./packages/runtime/src/l7/graphql.ts) pure tokenizer/parser | **Native** |
+| **L7 MCP** (`2025-03-26`..`2026-07-28`, legacy 64-msg batch cap, POST-only `2026-07-28`, `strict_tool_names`, `tool` rules) | [`l7/mcp.ts`](./packages/runtime/src/l7/mcp.ts) | **Native** |
+| **L7 JSON-RPC & SQL (audit-only)** | [`l7/jsonrpc.ts`](./packages/runtime/src/l7/jsonrpc.ts) | **Native** |
+| **Credential Placeholders & Binding** (`openshell:resolve:env:*`, `v<REV>_*`, `s<HANDLE>_*`, provider aliases, `auth_style`, `BodyPlaceholderGuard`, `request_body_credential_rewrite`, CWE-113) | Out-of-VM [`credentials.ts`](./packages/runtime/src/credentials.ts) + Workers Secrets / Secrets Store + `redirect: "manual"` | **Native** |
+| **AWS SigV4 Proxy Re-Signing & Zero-Secret OIDC** (`sigv4`, `sigv4:body`, `sigv4:no_body`) | Pure WebCrypto `crypto.subtle` SigV4 signer **or** Cloudflare Federated Credentials (`aws`, `google-cloud`, `anthropic`, `openai`) | **Native** |
+| **Built-in Middlewares** (`openshell/regex`, `content-guard*`) | [`middleware.ts`](./packages/runtime/src/middleware.ts) (`redact` / `block`, `fail_closed` / `fail_open`) | **Native** |
+| **Live Policy Hot-Reload & Immutable Startup Checks** | DO SQLite storage + atomic intercept prop swap + OCSF `5019` (JSON IR or Wasm YAML) | **Native** |
+| **OCSF v1.8.0 Audit Telemetry** (`4001`, `4002`, `4002+trace`, `2004`, `5019`, shorthand & JSONL) | [`ocsf.ts`](./packages/runtime/src/ocsf.ts) → Workers Logs / Logpush / `/_openshell/logs` | **Native** |
+| **`filesystem_policy` & `landlock`** | Firecracker VM boundary + `setpriv` cap drop + opportunistic Landlock probe (`hard_requirement` fails closed in strict mode) | **Degraded** *(full parity if Firecracker guest enables `CONFIG_SECURITY_LANDLOCK=y`)* |
+| **`binaries:` Per-Binary Egress Rules** | `/**` is **Native**; specific binary paths fail closed in strict mode or degrade to VM-scoped with `--allow-vm-scoped-binaries` | **Degraded / Opt-in** |
+| **`protocol: tcp` / `tls: skip` / Outbound WebSocket Inspection** | Fails closed in strict mode (Cloudflare GA outbound intercepts are HTTP/HTTPS only) | **Unsupported** |
+
+---
+
+## Verification & Security Guarantees
+
+Every commit is verified across **Rust, WebAssembly, VoidZero (`oxfmt` / `oxlint` / `tsdown` / Vitest 4), official upstream schemas, property fuzzing, and real Cloudflare `workerd`**:
+
+```bash
+npm run verify && npm run test:workerd && cargo clippy --workspace --all-targets -- -D warnings
+```
+
+| Verification Layer | What It Proves | Result |
+|---|---|---|
+| **Upstream Parser Parity** (`crates/openshell-cf-ir`) | Imports `ai-openshell/openshell`'s actual `openshell-policy-schema` crate (`#![forbid(unsafe_code)]`, `clippy::pedantic -D warnings`) | **17/17 Rust tests, 0 clippy warnings** |
+| **Oxc Static Codegen Proof** (`crates/openshell-cf-cli`) | Every generated `.ts` file is parsed and round-trip verified in-process by `oxc_parser 0.165.1` + `oxc_codegen 0.165.1` | **0 syntax errors statically** |
+| **Canonical IR Contract** ([`spec/policy-ir.schema.json`](./spec/policy-ir.schema.json)) | Every native CLI & Wasm `PolicyIR` output is validated against Draft 2020-12 JSON Schema via `ajv` | **100% schema valid** |
+| **Official OCSF v1.8.0 Schemas** ([`conformance/ocsf-v1.8.0/`](./conformance/ocsf-v1.8.0)) | Every emitted `4001`, `4002`, `4002+trace`, `2004`, and `5019` event validates against all 5 official upstream JSON Schemas | **100% schema valid** |
+| **Upstream Policy Conformance** ([`conformance/scenarios.json`](./conformance/scenarios.json)) | **45** traceable upstream scenarios compiled via the real Rust binary and executed in `@openshell/cloudflare-runtime` | **45/45 passing** |
+| **Security Property Fuzzing** ([`properties.test.ts`](./packages/runtime/tests/properties.test.ts)) | `fast-check`: CVE-2026-65092 path normalization (350 runs), zero raw/URL/Base64 secret leakage (120 runs), `< 25 ms` on 256 KiB ReDoS payloads & multi-star globs, SigV4 invariants (60 runs) | **100% passing** |
+| **Generated-Project E2E** ([`generated-project-smoke.test.ts`](./packages/runtime/tests/generated-project-smoke.test.ts)) | Compiles `sre-agent` & `github-readonly` and actually runs their auto-generated `tests/policy.test.ts` + `oxlint` | **23/23 auto-generated tests passing** |
+| **Real `workerd` Integration** ([`packages/runtime/workerd-smoke/`](./packages/runtime/workerd-smoke)) | Runs real SQLite `DurableObject`, `WorkerEntrypoint`, `workerd` WebCrypto SigV4, live `openshell_cf_wasm.wasm` YAML hot-reload, and `evictDurableObject` persistence inside local `workerd` via `@cloudflare/vitest-plugin` | **4/4 real `workerd` tests passing** |
+| **VoidZero Static Hygiene** | `oxfmt --check`, `oxlint` (139 rules), strict `tsc --noEmit`, `tsdown` bundle | **0 warnings, 0 errors** |
+
+---
+
+## Repository Structure
 
 ```text
 openshell-cloudflare/
@@ -98,51 +220,40 @@ openshell-cloudflare/
 │   └── policy-ir.schema.json      # Canonical Draft 2020-12 JSON Schema contract (Rust -> TS)
 ├── crates/
 │   ├── openshell-cf-ir/           # Upstream openshell-policy-schema -> validator -> compat -> PolicyIR
-│   ├── openshell-cf-cli/          # Single-binary `openshell-cf` + in-process oxc_parser/oxc_codegen verifier
-│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (~338 KiB gzipped) for live YAML in workerd
+│   ├── openshell-cf-cli/          # Single-binary `openshell-cf` CLI + in-process Oxc verifier + project generator
+│   └── openshell-cf-wasm/         # Zero-import wasm32-unknown-unknown build (338.5 KiB gzipped) for live YAML in workerd
 ├── packages/
-│   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS)
+│   └── runtime/                   # `@openshell/cloudflare-runtime` (zero-dep, pure Web-Standard TS, 37.75 kB gzipped)
 │       ├── src/
 │       │   ├── ir.ts              # PolicyIR v1 types + runtime invariant guard
-│       │   ├── match.ts           # Iterative DP globs, CVE-2026-65092 path normalizer, CIDR/SSRF gates
-│       │   ├── l7/                # One crisp file per protocol: rest.ts, graphql.ts, mcp.ts, jsonrpc.ts
+│       │   ├── match.ts           # Iterative 2-row DP globs, CVE-2026-65092 path normalizer, CIDR/SSRF gates
+│       │   ├── l7/                # Per-protocol evaluators: rest.ts, graphql.ts, mcp.ts, jsonrpc.ts
 │       │   ├── credentials.ts     # Linear-time placeholder broker, BodyPlaceholderGuard, WebCrypto SigV4
 │       │   ├── middleware.ts      # Built-in openshell/regex & content-guard stage
 │       │   ├── ocsf.ts            # Official OCSF v1.8.0 emitter + linear-time scrubber
 │       │   ├── engine.ts          # Pure `(PolicyIR, Request) -> Decision` engine
-│       │   ├── cloudflare.ts      # Thin DurableObject & WorkerEntrypoint adapter (JSON IR & Wasm YAML hot-reload)
+│       │   ├── cloudflare.ts      # DurableObject & WorkerEntrypoint adapters (JSON IR & Wasm YAML hot-reload)
 │       │   └── wasm.ts            # Zero-dependency WebAssembly bridge (`OpenShellWasmCompiler`)
-│       ├── tests/                 # Rust->TS IR, Wasm parity, generated-project E2E, OCSF schemas, 45 conformance, fast-check, DO
-│       └── workerd-smoke/         # Live Cloudflare workerd integration smoke test (SQLite DO + WebCrypto SigV4 + Wasm YAML)
+│       ├── tests/                 # 70 Vitest tests (Rust->TS IR, Wasm parity, E2E codegen, OCSF, 45 conformance, fast-check, DO)
+│       └── workerd-smoke/         # Real Cloudflare workerd integration smoke test (SQLite DO + WebCrypto + Wasm YAML)
 ├── conformance/
-│   ├── ocsf-v1.8.0/               # Official NVIDIA OCSF v1.8.0 JSON Schemas (4001, 4002, 2004, 5019)
-│   └── scenarios.json             # 45 traceable upstream ai-openshell/openshell conformance scenarios
-├── examples/                      # Verbatim NVIDIA OpenShell examples + SRE agent + provider profiles
+│   ├── ocsf-v1.8.0/               # 5 official upstream NVIDIA OCSF v1.8.0 JSON Schemas
+│   └── scenarios.json             # 45 traceable upstream ai-openshell/openshell policy-conformance scenarios
+├── examples/                      # Verbatim OpenShell policies + multi-protocol SRE agent + provider profiles
+├── docs/                          # Deep architecture notes, contribution guide, and primary-source specs
 ├── oxlint.json / .oxfmtrc.json    # VoidZero Oxlint & Oxfmt configs
 ├── tsdown.config.ts               # VoidZero Rolldown + Oxc bundler config
-├── vitest.config.ts               # Vitest 4 Node/conformance/property test config
-└── vitest.workerd.config.ts       # @cloudflare/vitest-plugin real workerd integration config
+├── vitest.config.ts               # Vitest 4 Node/conformance/property config
+└── vitest.workerd.config.ts       # @cloudflare/vitest-plugin real workerd config
 ```
 
 ---
 
-## Verification Pipeline
+## Documentation
 
-Run the entire Rust + Wasm + VoidZero + Conformance + Property + `workerd` verification suite:
-
-```bash
-npm run verify && npm run test:workerd && cargo clippy --workspace --all-targets -- -D warnings
-# Runs:
-#   1. oxfmt --check    (Rust-powered formatting check)
-#   2. oxlint           (Rust-powered linting, 0 warnings)
-#   3. tsc --noEmit     (strict TypeScript check for src + tests)
-#   4. tsdown           (Rolldown + Oxc ESM + .d.ts build)
-#   5. cargo build      (Rust release CLI + wasm32-unknown-unknown Wasm module)
-#   6. cargo test       (17 Rust tests across ir, cli, wasm)
-#   7. vitest run       (70 tests: Rust->TS IR, Wasm parity, generated-project E2E, OCSF schemas, 45 conformance, fast-check, DO)
-#   8. test:workerd     (4 real Cloudflare workerd tests: SQLite DO + WebCrypto SigV4 + live Wasm YAML hot-reload + DO eviction)
-#   9. cargo clippy     (0 warnings across all + pedantic)
-```
+- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Deep technical architecture, trust boundaries, and security invariants
+- [`docs/UPSTREAM_CONTRIBUTION.md`](./docs/UPSTREAM_CONTRIBUTION.md) — Notes on SPDX/DCO alignment and upstream interoperability
+- [`docs/research/`](./docs/research) — Primary-source technical specs extracted from `ai-openshell/openshell` and `cloudflare/workerd`
 
 ## License
 
